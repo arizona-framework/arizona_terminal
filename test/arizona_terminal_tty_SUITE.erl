@@ -29,6 +29,8 @@
 -export([raising_driver_restores_terminal/1]).
 -export([raising_teardown_keeps_the_first_exception/1]).
 -export([bad_paint_restores_terminal/1]).
+-export([bad_keys_restores_terminal/1]).
+-export([bad_first_paint_writes_nothing/1]).
 -export([refused_output_restores_terminal/1]).
 -export([ended_output_is_not_written_again/1]).
 -export([failed_start_leaves_no_reload/1]).
@@ -74,6 +76,8 @@ all() ->
         raising_driver_restores_terminal,
         raising_teardown_keeps_the_first_exception,
         bad_paint_restores_terminal,
+        bad_keys_restores_terminal,
+        bad_first_paint_writes_nothing,
         refused_output_restores_terminal,
         ended_output_is_not_written_again,
         failed_start_leaves_no_reload,
@@ -462,9 +466,26 @@ bad_paint_restores_terminal(Config) when is_list(Config) ->
     ?assertEqual([~"raise-driver-teardown"], collect_frames()),
     ok = arizona_terminal_session:stop(Session).
 
+bad_keys_restores_terminal(Config) when is_list(Config) ->
+    Session = start_raising(bad_keys),
+    ?assertError(
+        {case_clause, {stop, bad_keys}}, arizona_terminal_session:handle_key(Session, ~"k")
+    ),
+    ?assertEqual([~"raise-driver-teardown"], collect_frames()),
+    ok = arizona_terminal_session:stop(Session).
+
+%% The setup goes out with the first frame, so there is nothing to undo.
+bad_first_paint_writes_nothing(Config) when is_list(Config) ->
+    ?assertError({case_clause, {_, carry_on, _}}, start_raising(bad_first_paint)),
+    ?assertEqual([], collect_frames()).
+
 %% The output function refused this frame alone, as `io:put_chars/1` does a byte that is
 %% not UTF-8, so the teardown still goes through it.
 refused_output_restores_terminal(Config) when is_list(Config) ->
+    [ok = refused_output(Raise) || Raise <- [error, throw]],
+    ok.
+
+refused_output(Raise) ->
     Self = self(),
     {ok, Session} = start_farewell(#{}, fun(Io) ->
         case unicode:characters_to_binary(Io) of
@@ -472,12 +493,18 @@ refused_output_restores_terminal(Config) when is_list(Config) ->
                 Self ! {out, Bin},
                 ok;
             _NotUtf8 ->
-                error(badarg)
+                erlang:Raise(badarg)
         end
     end),
     _Initial = next_out(),
     Effects = [arizona_term_demo_effects:log(<<"caf", 233:8>>)],
-    ?assertError(badarg, arizona_terminal_session:handle_push(Session, Effects)),
+    Raised =
+        try
+            arizona_terminal_session:handle_push(Session, Effects)
+        catch
+            Class:badarg -> Class
+        end,
+    ?assertEqual(Raise, Raised),
     ?assertEqual([iolist_to_binary(io_ansi:cursor_show())], collect_frames()),
     ok = arizona_terminal_session:stop(Session).
 

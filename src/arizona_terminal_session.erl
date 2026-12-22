@@ -129,7 +129,7 @@ repainted. A read that maps to nothing returns `{cont, Session}` without repaint
 -spec handle_key(session(), string() | binary()) -> {cont, session()} | quit.
 handle_key(#session{driver = Driver, dstate = DState} = Session, Input) ->
     {Commands, DState1} = on_raise(
-        fun() -> {_, _} = call_keys(Driver, to_binary(Input), DState) end,
+        fun() -> call_keys(Driver, to_binary(Input), DState) end,
         fun() -> do_teardown(Session) end
     ),
     Session1 = Session#session{dstate = DState1},
@@ -363,22 +363,17 @@ repaint(Session, Effects) ->
     Frame = render_frame(Pid, LastFrame),
     Teardown = fun() -> do_teardown(Session) end,
     {Output, Next, DState1} = on_raise(
-        fun() ->
-            case call_paint(Driver, Frame, Effects, DState) of
-                {_, continue, _} = Paint -> Paint;
-                {_, stop, _} = Paint -> Paint
-            end
-        end,
+        fun() -> call_paint(Driver, Frame, Effects, DState) end,
         Teardown
     ),
-    %% An error is about this output alone, such as a byte `io:put_chars/1` refuses. After an
-    %% exit nothing more can be written.
+    %% An error or a throw is about this output alone, such as a byte `io:put_chars/1`
+    %% refuses. After an exit nothing more can be written.
     ok =
         try
             Out(Output)
         catch
-            error:Reason:Stacktrace ->
-                on_raise(fun() -> erlang:raise(error, Reason, Stacktrace) end, Teardown)
+            Class:Reason:Stacktrace when Class =/= exit ->
+                on_raise(fun() -> erlang:raise(Class, Reason, Stacktrace) end, Teardown)
         end,
     Session1 = Session#session{dstate = DState1, frame = Frame},
     case Next of
@@ -402,15 +397,24 @@ call_init(Driver, Arg) ->
     end.
 
 call_keys(Driver, Bytes, DState) ->
-    case erlang:function_exported(Driver, keys, 2) of
-        true -> Driver:keys(Bytes, DState);
-        false -> arizona_terminal_default_driver:keys(Bytes, DState)
+    Keys =
+        case erlang:function_exported(Driver, keys, 2) of
+            true -> Driver:keys(Bytes, DState);
+            false -> arizona_terminal_default_driver:keys(Bytes, DState)
+        end,
+    case Keys of
+        {Commands, _} when is_list(Commands) -> Keys
     end.
 
 call_paint(Driver, Frame, Effects, DState) ->
-    case erlang:function_exported(Driver, paint, 3) of
-        true -> Driver:paint(Frame, Effects, DState);
-        false -> arizona_terminal_default_driver:paint(Frame, Effects, DState)
+    Paint =
+        case erlang:function_exported(Driver, paint, 3) of
+            true -> Driver:paint(Frame, Effects, DState);
+            false -> arizona_terminal_default_driver:paint(Frame, Effects, DState)
+        end,
+    case Paint of
+        {_, continue, _} -> Paint;
+        {_, stop, _} -> Paint
     end.
 
 call_setup(Driver, DState) ->
