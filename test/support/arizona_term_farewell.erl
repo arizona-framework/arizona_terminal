@@ -1,16 +1,26 @@
 -module(arizona_term_farewell).
 -include_lib("arizona/include/arizona_stateful.hrl").
 -include("arizona_terminal.hrl").
--export([mount/1, render/1, handle_event/3, handle_info/2, handle_drain/2]).
+-export([mount/1, render/1, handle_event/3, handle_info/2, handle_drain/2, unmount/1]).
 
 %% A `?terminal` view that says goodbye as it stops: a drain logs a last line and
 %% ends the live process, so its transport handles that push once the view is gone.
-%% `drain_on_mount` has the view drain itself before anything has rendered it.
+%% `drain_on_mount` has the view drain itself before anything has rendered it, and
+%% `raise_on_unmount` has its cleanup raise. A `mount_gate` counter lets that many mounts
+%% through, and the next one raises.
 
 -spec mount(az:bindings()) -> az:mount_ret().
 mount(Bindings) ->
+    ok = pass_gate(maps:get(mount_gate, Bindings, undefined)),
     ok = maybe_drain(maps:get(drain_on_mount, Bindings, false)),
-    {#{id => ~"farewell", count => 0}, #{}}.
+    {
+        #{
+            id => ~"farewell",
+            count => 0,
+            raise_on_unmount => maps:get(raise_on_unmount, Bindings, false)
+        },
+        #{}
+    }.
 
 -spec render(az:bindings()) -> az:template().
 render(Bindings) ->
@@ -31,12 +41,23 @@ handle_info(arizona_connected, Bindings) ->
 handle_drain(_Deadline, Bindings) ->
     {stop, Bindings, [arizona_term_demo_effects:log(~"goodbye")]}.
 
+-spec unmount(az:bindings()) -> az:unmount_ret().
+unmount(#{raise_on_unmount := false}) ->
+    ok.
+
 %% --------------------------------------------------------------------
 %% Internal functions
 %% --------------------------------------------------------------------
 
 count(#{count := Count} = Bindings) ->
     Bindings#{count => Count + 1}.
+
+pass_gate(undefined) ->
+    ok;
+pass_gate(Gate) ->
+    ok = counters:sub(Gate, 1, 1),
+    true = counters:get(Gate, 1) >= 0,
+    ok.
 
 maybe_drain(true) ->
     self() ! {arizona_drain, 0},

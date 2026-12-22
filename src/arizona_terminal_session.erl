@@ -17,11 +17,16 @@ must forward each `{arizona_push, _, _, Effects, _}` it receives to `handle_push
 reads to `handle_key/2`, terminal resizes to `resize/3`, and `{arizona_reloader, reload}`
 to `handle_reload/1,2`.
 
-The owning process must also trap exits, and end the session when the live view's
-`{'EXIT', _, _}` arrives, with `teardown/1` and then `stop/1`. That message is the one sign
-that the view is over: a view may push effects and stop (a drain, say), so it can be gone
-by the time a push or a key is handled. Its last effects are then painted over the last
-frame, and the call returns `{cont, Session}` as usual.
+The owning process must also:
+
+- trap exits, and end the session when the live view's `{'EXIT', _, _}` arrives, with
+  `teardown/1` and then `stop/1`. That message is the one sign that the view is over: a
+  view may push effects and stop (a drain, say), so it can be gone by the time a push or a
+  key is handled. Its last effects are then painted over the last frame, and the call
+  returns `{cont, Session}` as usual.
+- handle these messages in arrival order: taking the `'EXIT'` first loses the last effects.
+- call `stop/1` after a `quit` from `handle_key/2`, `handle_push/2` or `handle_reload/1,2`,
+  which have emitted the teardown but leave the view running.
 
 In dev mode (`arizona_reloader:enabled/0`) the owning process joins the reloader topic,
 and `handle_reload/1,2` remounts the view on fresh code in place: a fun held in the view's
@@ -79,6 +84,9 @@ The initial paint decides `continue`/`stop` like every other paint: a driver tha
 stops on the very first frame gets `quit` instead of a session, having already
 emitted its teardown. Since the caller never receives a session it could stop,
 `start/5` also stops the live process itself on that path.
+
+Raises when the view's `mount/1` does, or when the view ends before it returned. Nothing
+has been written to the terminal then.
 """.
 -spec start(Handler, Bindings, Driver, DriverArg, Out) -> {ok, session()} | quit when
     Handler :: module(),
@@ -164,18 +172,23 @@ fresh one from `Bindings` (a transport passes its current connection context, e.
 latest `term_rows`/`term_cols`), then repaints it. The view's state resets, as a browser
 page's does on reload. Further reloads already queued are folded into this one, and so
 are pushes the old view queued, which describe a view that no longer exists. Returns
-`quit` if the driver stops on the repaint. A session that did not join the reloader
+`quit` if the driver stops on the repaint. Raises when the fresh view's mount does, with
+the teardown emitted: there is no view left to serve. A session that did not join the reloader
 topic (the reloader was not enabled when it started) ignores it.
 """.
 -spec handle_reload(session(), arizona_template:bindings()) -> {cont, session()} | quit.
 handle_reload(#session{reloader = false} = Session, _Bindings) ->
     {cont, Session};
 handle_reload(#session{pid = OldPid, handler = Handler} = Session, Bindings) ->
-    %% Unlinked first: transports trap exits and end the session on any 'EXIT'.
-    true = unlink(OldPid),
     ok = stop_view(OldPid),
-    ok = flush_reload(OldPid),
-    {Pid, ViewId} = mount(Handler, Bindings),
+    {Pid, ViewId} =
+        try
+            mount(Handler, Bindings)
+        catch
+            Class:Reason:Stacktrace ->
+                ok = do_teardown(Session),
+                erlang:raise(Class, Reason, Stacktrace)
+        end,
     repaint(Session#session{pid = Pid, view_id = ViewId, bindings = Bindings}, []).
 
 -doc """
@@ -192,7 +205,9 @@ resize(#session{pid = Pid, view_id = ViewId}, Rows, Cols) ->
 -doc """
 Stops the live process backing the session. A transport calls this when its
 connection ends, so the view doesn't outlive the transport (and unsubscribes from
-any pubsub channels). A view that already ended is not an error. Teardown output is
+any pubsub channels). A view that already ended is not an error. The messages the session
+left in the calling process (pushes, reloads, the view's `'EXIT'`) are dropped, so they
+cannot act on a later session of the same process. Teardown output is
 emitted on the quit path, not here -- on a disconnect the client is gone, so there's
 nothing to write to.
 """.
@@ -223,8 +238,13 @@ pid(#session{pid = Pid}) ->
 
 mount(Handler, Bindings) ->
     {ok, Pid} = arizona_live:start_link(Handler, Bindings, self(), []),
-    {ok, ViewId, _} = arizona_live:mount(Pid),
-    {Pid, ViewId}.
+    try arizona_live:mount(Pid) of
+        {ok, ViewId, _} -> {Pid, ViewId}
+    catch
+        Class:Reason:Stacktrace ->
+            ok = stop_view(Pid),
+            erlang:raise(Class, Reason, Stacktrace)
+    end.
 
 join_reloader(true) -> arizona_reloader:join(self());
 join_reloader(false) -> ok.
@@ -233,19 +253,23 @@ leave_reloader(true) -> arizona_reloader:leave(self());
 leave_reloader(false) -> ok.
 
 %% Any exit means the view is gone, which is all a stop asks for: noproc when it had
-%% already ended, its own reason when it was ending as the stop reached it.
+%% already ended, its own reason when it was ending as the stop reached it. Unlinked first,
+%% so its end is no 'EXIT' to the owning process, which takes one as the session's end.
 stop_view(Pid) ->
-    try
-        arizona_live:stop(Pid)
-    catch
-        exit:_Reason -> ok
-    end.
+    true = unlink(Pid),
+    ok =
+        try
+            arizona_live:stop(Pid)
+        catch
+            exit:_Reason -> ok
+        end,
+    flush(Pid).
 
-flush_reload(OldPid) ->
+flush(Pid) ->
     receive
-        {arizona_reloader, reload} -> flush_reload(OldPid);
-        {'EXIT', OldPid, _Reason} -> flush_reload(OldPid);
-        {arizona_push, _ViewId, _Ops, _Effects, _Observed} -> flush_reload(OldPid)
+        {arizona_reloader, reload} -> flush(Pid);
+        {'EXIT', Pid, _Reason} -> flush(Pid);
+        {arizona_push, _ViewId, _Ops, _Effects, _Observed} -> flush(Pid)
     after 0 -> ok
     end.
 

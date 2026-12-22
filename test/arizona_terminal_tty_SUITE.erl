@@ -15,6 +15,12 @@
 -export([serve_survives_key_to_stopped_view/1]).
 -export([serve_survives_view_stopping_under_a_key/1]).
 -export([serve_paints_farewell_of_view_stopped_at_mount/1]).
+-export([serve_repaints_latest_frame_of_stopped_view/1]).
+-export([serve_survives_raising_unmount/1]).
+-export([serve_leaves_nothing_to_its_caller/1]).
+-export([serve_ignores_normal_exit_of_other_process/1]).
+-export([serve_restores_terminal_on_eof/1]).
+-export([failed_reload_mount_restores_terminal/1]).
 -export([serve_forwards_wide_codepoint_list/1]).
 -export([serve_remounts_on_reload/1]).
 -export([serve_ignores_reload_without_reloader/1]).
@@ -43,6 +49,12 @@ all() ->
         serve_survives_key_to_stopped_view,
         serve_survives_view_stopping_under_a_key,
         serve_paints_farewell_of_view_stopped_at_mount,
+        serve_repaints_latest_frame_of_stopped_view,
+        serve_survives_raising_unmount,
+        serve_leaves_nothing_to_its_caller,
+        serve_ignores_normal_exit_of_other_process,
+        serve_restores_terminal_on_eof,
+        failed_reload_mount_restores_terminal,
         serve_forwards_wide_codepoint_list,
         serve_remounts_on_reload,
         serve_ignores_reload_without_reloader
@@ -107,7 +119,7 @@ serve_loops_through_multiple_keys(Config) when is_list(Config) ->
     self() ! {term_input, ~"j"},
     self() ! {term_input, eof},
     ok = arizona_terminal_tty:serve(Session, Reader),
-    [Frame1, Frame2] = collect_frames(),
+    [Frame1, Frame2, _Teardown] = collect_frames(),
     ?assert(contains(Frame1, ~"> Options")),
     ?assert(contains(Frame2, ~"> Send message")),
     ?assert(down_within(RMon, Reader)),
@@ -228,6 +240,95 @@ serve_paints_farewell_of_view_stopped_at_mount(Config) when is_list(Config) ->
         ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), Teardown)
     end).
 
+%% The farewell is painted over the frame the terminal shows, not an older one.
+serve_repaints_latest_frame_of_stopped_view(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session0, view := ViewPid, reader := Reader} = Fixture) ->
+        {cont, Session} = arizona_terminal_session:handle_key(Session0, ~"j"),
+        [_Initial, _Counted] = collect_frames(),
+        ViewPid ! {arizona_drain, 0},
+        ok = await_down(Fixture),
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        [Farewell, _Teardown] = collect_frames(),
+        ?assert(contains(Farewell, ~"count 1"))
+    end).
+
+%% The view's own cleanup failing is the view's error, logged by it: the session it was
+%% serving is over either way.
+serve_survives_raising_unmount(Config) when is_list(Config) ->
+    with_farewell(#{raise_on_unmount => true}, fun(Fixture) ->
+        #{session := Session, reader := Reader} = Fixture,
+        self() ! {term_input, eof},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        ok = await_down(Fixture)
+    end).
+
+%% serve/2 runs in the caller of start/3, which goes on after it: the linked reader's death
+%% must not kill it, and nothing of the ended session may stay in its mailbox, where it
+%% would act on the caller's next one.
+serve_leaves_nothing_to_its_caller(Config) when is_list(Config) ->
+    Self = self(),
+    {Caller, Mon} = spawn_monitor(fun() ->
+        _Prev = process_flag(trap_exit, true),
+        {ok, Session} = arizona_terminal_session:start(
+            arizona_term_farewell, #{}, arizona_term_demo_driver, [], fun(_Io) -> ok end
+        ),
+        Reader = spawn_link(fun() -> timer:sleep(infinity) end),
+        ViewPid = arizona_terminal_session:pid(Session),
+        self() ! {term_input, [4]},
+        self() ! {term_input, ~"j"},
+        ViewPid ! {arizona_view, ~"farewell", tick},
+        %% Served after the tick, so its push is queued too.
+        {ok, _Frame, _Observed} = arizona_live:render_current(ViewPid),
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        true = process_flag(trap_exit, false),
+        ?assertNot(is_process_alive(Reader)),
+        Self ! {self(), process_info(self(), messages)}
+    end),
+    receive
+        {Caller, Messages} -> ?assertEqual({messages, []}, Messages);
+        {'DOWN', Mon, process, Caller, Reason} -> ct:fail({caller_died, Reason})
+    after 5000 -> ct:fail(no_answer)
+    end.
+
+%% A process of the caller's own that ends normally says nothing about the session: the key
+%% behind its 'EXIT' is still handled.
+serve_ignores_normal_exit_of_other_process(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, reader := Reader}) ->
+        _Initial = next_out(),
+        self() ! {'EXIT', spawn(fun() -> ok end), normal},
+        self() ! {term_input, ~"j"},
+        self() ! {term_input, eof},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        [Counted | _] = collect_frames(),
+        ?assert(contains(Counted, ~"count 1"))
+    end).
+
+%% End of input is no quit path of the driver's, so the loop restores the terminal itself.
+serve_restores_terminal_on_eof(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, reader := Reader}) ->
+        _Initial = next_out(),
+        self() ! {term_input, eof},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        ?assertEqual([iolist_to_binary(io_ansi:cursor_show())], collect_frames())
+    end).
+
+%% A reload onto code whose mount/1 raises has no view to go on with: the error reaches the
+%% caller, with the terminal restored and nothing left behind.
+failed_reload_mount_restores_terminal(Config) when is_list(Config) ->
+    with_reloader(fun() ->
+        Gate = counters:new(1, []),
+        ok = counters:put(Gate, 1, 1),
+        with_farewell(#{mount_gate => Gate}, fun(#{session := Session, reader := Reader}) ->
+            _Initial = next_out(),
+            self() ! {arizona_reloader, reload},
+            ?assertExit(
+                {{{badmatch, false}, _Stack}, _Call}, arizona_terminal_tty:serve(Session, Reader)
+            ),
+            ?assertEqual([iolist_to_binary(io_ansi:cursor_show())], collect_frames()),
+            ?assertEqual([], [Exit || {'EXIT', _From, _Reason} = Exit <- mailbox()])
+        end)
+    end).
+
 %% --------------------------------------------------------------------
 %% Read shape -- the reader forwards a codepoint list, not a byte binary.
 %% --------------------------------------------------------------------
@@ -268,7 +369,7 @@ serve_remounts_on_reload(Config) when is_list(Config) ->
         self() ! {term_input, ~"j"},
         self() ! {term_input, eof},
         ok = arizona_terminal_tty:serve(Session, Reader),
-        [Moved, Remounted, MovedAgain] = from_frame(~"> Options", collect_frames()),
+        [Moved, Remounted, MovedAgain, _Teardown] = from_frame(~"> Options", collect_frames()),
         ?assert(contains(Moved, ~"> Options")),
         ?assert(contains(Remounted, ~"> New Game")),
         ?assert(contains(MovedAgain, ~"> Options")),
@@ -287,7 +388,8 @@ serve_ignores_reload_without_reloader(Config) when is_list(Config) ->
     self() ! {arizona_reloader, reload},
     self() ! {term_input, eof},
     ok = arizona_terminal_tty:serve(Session, Reader),
-    ?assert(contains(lists:last(collect_frames()), ~"> Options")).
+    [_Teardown, Last | _] = lists:reverse(collect_frames()),
+    ?assert(contains(Last, ~"> Options")).
 
 %% --------------------------------------------------------------------
 %% Helpers
@@ -317,6 +419,10 @@ with_farewell(Bindings, Fun) ->
     after
         process_flag(trap_exit, Prev)
     end.
+
+mailbox() ->
+    {messages, Messages} = process_info(self(), messages),
+    Messages.
 
 %% The view's pushes and its 'EXIT' are all in the mailbox once its 'DOWN' is.
 await_down(#{view := ViewPid, vmon := VMon}) ->
