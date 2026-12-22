@@ -92,9 +92,9 @@ production passes real keys and real auth.
 %% A caller's own `max_sessions` in `daemon_opts` overrides this default.
 -define(DEFAULT_MAX_SESSIONS, 100).
 
-%% Finite per-frame send timeout. With the ssh default of `infinity`, a client that
-%% stops extending its flow-control window blocks the channel forever while pushes
-%% accumulate (unbounded memory). A finite timeout bounds each send instead.
+%% How long a frame may wait for a client that stops extending its flow-control window.
+%% Unbounded, such a client blocks its channel for as long as it stays connected, while
+%% pushes accumulate behind the write.
 -define(SEND_TIMEOUT, 5000).
 
 %% --------------------------------------------------------------------
@@ -280,14 +280,19 @@ start_session(Conn, ChannelId, #state{handler = Handler, driver = Driver} = Stat
 mount_bindings(#state{rows = Rows, cols = Cols}) ->
     #{term_rows => Rows, term_cols => Cols}.
 
-%% Write to the SSH channel under a finite timeout so a stalled client (one that
-%% stops extending its flow-control window) cannot block the channel forever.
-%% Type 0 is normal channel data. A send error (a closing channel, or a timeout on
-%% a stalled peer) is swallowed -- the matching `closed` event stops the session.
+%% Write to the SSH channel, or end it when the client has taken none of it in time. The
+%% write runs in a process of its own because `ssh_connection:send/5` does not apply its
+%% timeout to data held back by the client's window. Type 0 is normal channel data. A send
+%% error (a closing channel) is swallowed -- the matching `closed` event stops the session.
 send(Conn, ChannelId, Iodata) ->
-    case ssh_connection:send(Conn, ChannelId, 0, Iodata, ?SEND_TIMEOUT) of
-        ok -> ok;
-        {error, _Reason} -> ok
+    {Writer, Mon} = spawn_monitor(fun() ->
+        ssh_connection:send(Conn, ChannelId, 0, Iodata, infinity)
+    end),
+    receive
+        {'DOWN', Mon, process, Writer, _Reason} -> ok
+    after ?SEND_TIMEOUT ->
+        true = exit(Writer, kill),
+        exit({shutdown, client_stalled})
     end.
 
 reply(_Conn, _ChannelId, false) ->

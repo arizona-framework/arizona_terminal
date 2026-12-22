@@ -13,6 +13,7 @@
 -export([disconnect_removes_subscriber/1]).
 -export([live_view_crash_tears_down/1]).
 -export([stopping_view_says_goodbye/1]).
+-export([stalled_client_ends_channel/1]).
 -export([daemon_opts_bounds_sessions/1]).
 -export([data_before_shell_keeps_channel/1]).
 -export([window_change_before_shell_sizes_view/1]).
@@ -38,6 +39,7 @@ all() ->
         disconnect_removes_subscriber,
         live_view_crash_tears_down,
         stopping_view_says_goodbye,
+        stalled_client_ends_channel,
         daemon_opts_bounds_sessions,
         data_before_shell_keeps_channel,
         window_change_before_shell_sizes_view,
@@ -163,18 +165,8 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     %% A view that pushes effects and then stops may be gone before its channel handles
     %% them. The channel is suspended until it is, which forces that order: the client
     %% still gets the farewell, and then its terminal back.
-    {ok, Daemon} = arizona_terminal_ssh:start(#{
-        port => 0,
-        handler => arizona_term_farewell,
-        driver => arizona_term_demo_driver,
-        system_dir => filename:join(?config(priv_dir, Config), "host_keys"),
-        daemon_opts => [
-            {auth_methods, "password"},
-            {user_passwords, [{?USER, ?PASSWORD}]}
-        ]
-    }),
-    {ok, Info} = ssh:daemon_info(Daemon),
-    {Conn, _Ch} = connect(proplists:get_value(port, Info)),
+    {Daemon, Port} = start_farewell_daemon(Config),
+    {Conn, _Ch} = connect(Port),
     _ = recv_until(Conn, ~"count 0", 3000),
     LivePid = live_view(arizona_term_farewell),
     {links, [Channel]} = process_info(LivePid, links),
@@ -188,6 +180,34 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     ok = sys:resume(Channel),
     Output = recv_until(Conn, iolist_to_binary(io_ansi:cursor_show()), 3000),
     ?assert(contains(Output, ~"goodbye")),
+    ok = ssh:close(Conn),
+    ok = ssh:stop_daemon(Daemon).
+
+stalled_client_ends_channel(Config) when is_list(Config) ->
+    %% A client that stops extending its flow-control window blocks the channel's writes.
+    %% The channel gives up on it, and its view goes with it, rather than waiting for as
+    %% long as the client stays connected. Nothing answers this client's 60-byte window.
+    {Daemon, Port} = start_farewell_daemon(Config),
+    {ok, Conn} = ssh:connect("localhost", Port, connect_opts()),
+    {ok, Ch} = ssh_connection:session_channel(Conn, 60, 60, 5000),
+    ok = ssh_connection:shell(Conn, Ch),
+    _ = recv_until(Conn, ~"count 0", 3000),
+    LivePid = live_view(arizona_term_farewell),
+    {links, [Channel]} = process_info(LivePid, links),
+    ViewMon = monitor(process, LivePid),
+    ChannelMon = monitor(process, Channel),
+    lists:foreach(
+        fun(_N) -> LivePid ! {arizona_view, ~"farewell", tick} end, lists:seq(1, 10)
+    ),
+    receive
+        {'DOWN', ChannelMon, process, Channel, Reason} ->
+            ?assertEqual({shutdown, client_stalled}, Reason)
+    after 15000 -> ct:fail(channel_still_blocked)
+    end,
+    receive
+        {'DOWN', ViewMon, process, LivePid, _Reason} -> ok
+    after 3000 -> ct:fail(view_still_running)
+    end,
     ok = ssh:close(Conn),
     ok = ssh:stop_daemon(Daemon).
 
@@ -332,6 +352,28 @@ write_host_key(Dir) ->
 
 %% Connect as the OTP ssh client, allocate an 80x24 pty, and request a shell --
 %% the same sequence `ssh -t` performs.
+start_farewell_daemon(Config) ->
+    {ok, Daemon} = arizona_terminal_ssh:start(#{
+        port => 0,
+        handler => arizona_term_farewell,
+        driver => arizona_term_demo_driver,
+        system_dir => filename:join(?config(priv_dir, Config), "host_keys"),
+        daemon_opts => [
+            {auth_methods, "password"},
+            {user_passwords, [{?USER, ?PASSWORD}]}
+        ]
+    }),
+    {ok, Info} = ssh:daemon_info(Daemon),
+    {Daemon, proplists:get_value(port, Info)}.
+
+connect_opts() ->
+    [
+        {user, ?USER},
+        {password, ?PASSWORD},
+        {silently_accept_hosts, true},
+        {user_interaction, false}
+    ].
+
 connect(Port) ->
     {Conn, Ch} = connect_pty(Port),
     ok = ssh_connection:shell(Conn, Ch),
@@ -342,12 +384,7 @@ connect(Port) ->
 %% window in which a client's data / window-change reaches a channel that has no
 %% session yet.
 connect_pty(Port) ->
-    {ok, Conn} = ssh:connect("localhost", Port, [
-        {user, ?USER},
-        {password, ?PASSWORD},
-        {silently_accept_hosts, true},
-        {user_interaction, false}
-    ]),
+    {ok, Conn} = ssh:connect("localhost", Port, connect_opts()),
     {ok, Ch} = ssh_connection:session_channel(Conn, 5000),
     success = ssh_connection:ptty_alloc(Conn, Ch, [
         {term, "xterm"}, {width, 80}, {height, 24}
