@@ -111,19 +111,8 @@ serve(Session, Reader) ->
     try
         loop(Session)
     after
-        ok = stop_session(Session),
+        ok = arizona_terminal_session:stop(Session),
         true = exit(Reader, kill)
-    end.
-
-%% Stop the live view backing the session, tolerating one that has already exited
-%% (the `{'EXIT', _, _}` loop path is where the live process is what died);
-%% `gen_server:stop/1` would otherwise raise `noproc`.
--spec stop_session(arizona_terminal_session:session()) -> ok.
-stop_session(Session) ->
-    try
-        arizona_terminal_session:stop(Session)
-    catch
-        exit:noproc -> ok
     end.
 
 loop(Session) ->
@@ -148,7 +137,9 @@ loop(Session) ->
                 {cont, Session1} -> loop(Session1)
             end;
         {'EXIT', _From, _Reason} ->
-            ok;
+            %% The view (or the reader) ended by itself, so no quit path has restored the
+            %% terminal.
+            arizona_terminal_session:teardown(Session);
         _Other ->
             %% Anything else is not ours to act on, but it must not accumulate:
             %% an unmatched message would sit here for the life of the session,

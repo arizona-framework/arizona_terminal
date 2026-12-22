@@ -12,6 +12,7 @@
 -export([chat_broadcasts_to_all_terminals/1]).
 -export([disconnect_removes_subscriber/1]).
 -export([live_view_crash_tears_down/1]).
+-export([stopping_view_says_goodbye/1]).
 -export([daemon_opts_bounds_sessions/1]).
 -export([data_before_shell_keeps_channel/1]).
 -export([window_change_before_shell_sizes_view/1]).
@@ -36,6 +37,7 @@ all() ->
         chat_broadcasts_to_all_terminals,
         disconnect_removes_subscriber,
         live_view_crash_tears_down,
+        stopping_view_says_goodbye,
         daemon_opts_bounds_sessions,
         data_before_shell_keeps_channel,
         window_change_before_shell_sizes_view,
@@ -157,6 +159,38 @@ live_view_crash_tears_down(Config) when is_list(Config) ->
     _ = recv_until(Conn, iolist_to_binary(io_ansi:cursor_show()), 3000),
     ok = ssh:close(Conn).
 
+stopping_view_says_goodbye(Config) when is_list(Config) ->
+    %% A view that pushes effects and then stops may be gone before its channel handles
+    %% them. The channel is suspended until it is, which forces that order: the client
+    %% still gets the farewell, and then its terminal back.
+    {ok, Daemon} = arizona_terminal_ssh:start(#{
+        port => 0,
+        handler => arizona_term_farewell,
+        driver => arizona_term_demo_driver,
+        system_dir => filename:join(?config(priv_dir, Config), "host_keys"),
+        daemon_opts => [
+            {auth_methods, "password"},
+            {user_passwords, [{?USER, ?PASSWORD}]}
+        ]
+    }),
+    {ok, Info} = ssh:daemon_info(Daemon),
+    {Conn, _Ch} = connect(proplists:get_value(port, Info)),
+    _ = recv_until(Conn, ~"count 0", 3000),
+    LivePid = live_view(arizona_term_farewell),
+    {links, [Channel]} = process_info(LivePid, links),
+    Mon = monitor(process, LivePid),
+    ok = sys:suspend(Channel),
+    LivePid ! {arizona_drain, 0},
+    receive
+        {'DOWN', Mon, process, LivePid, _Reason} -> ok
+    after 3000 -> ct:fail(view_still_running)
+    end,
+    ok = sys:resume(Channel),
+    Output = recv_until(Conn, iolist_to_binary(io_ansi:cursor_show()), 3000),
+    ?assert(contains(Output, ~"goodbye")),
+    ok = ssh:close(Conn),
+    ok = ssh:stop_daemon(Daemon).
+
 daemon_opts_bounds_sessions(Config) when is_list(Config) ->
     %% The daemon caps concurrent session channels by default, so a client cannot
     %% mount unlimited live views (each is a process + pubsub subscription).
@@ -246,6 +280,11 @@ reload_remounts_in_place(Config) when is_list(Config) ->
 %% --------------------------------------------------------------------
 %% Helpers
 %% --------------------------------------------------------------------
+
+%% The one live process running `Handler`, found by the label it gives itself.
+live_view(Handler) ->
+    [Pid] = [P || P <- processes(), proc_lib:get_label(P) =:= {arizona_live, Handler}],
+    Pid.
 
 %% Wait until exactly one subscriber has been added to the demo channel since
 %% `Before`, returning its pid (the live view the just-connected channel mounted).

@@ -11,6 +11,10 @@
 -export([serve_quits_on_push_quit_effect/1]).
 -export([serve_exits_on_linked_death/1]).
 -export([serve_tolerates_dead_view/1]).
+-export([serve_paints_pushes_of_stopped_view/1]).
+-export([serve_survives_key_to_stopped_view/1]).
+-export([serve_survives_view_stopping_under_a_key/1]).
+-export([serve_paints_farewell_of_view_stopped_at_mount/1]).
 -export([serve_forwards_wide_codepoint_list/1]).
 -export([serve_remounts_on_reload/1]).
 -export([serve_ignores_reload_without_reloader/1]).
@@ -35,6 +39,10 @@ all() ->
         serve_quits_on_push_quit_effect,
         serve_exits_on_linked_death,
         serve_tolerates_dead_view,
+        serve_paints_pushes_of_stopped_view,
+        serve_survives_key_to_stopped_view,
+        serve_survives_view_stopping_under_a_key,
+        serve_paints_farewell_of_view_stopped_at_mount,
         serve_forwards_wide_codepoint_list,
         serve_remounts_on_reload,
         serve_ignores_reload_without_reloader
@@ -140,7 +148,7 @@ serve_exits_on_linked_death(Config) when is_list(Config) ->
     ?assert(down_within(RMon, Reader)).
 
 %% A mid-session view crash: the live view itself dies. Its {'EXIT', _, _} ends the
-%% loop, then serve/2's teardown tries to stop an already-dead view -- stop_session/1
+%% loop, then serve/2's cleanup stops an already-dead view -- arizona_terminal_session:stop/1
 %% must swallow the exit:noproc gen_server:stop raises, so serve/2 still returns ok and
 %% the reader is reaped. Removing that catch makes serve/2 crash with noproc here.
 serve_tolerates_dead_view(Config) when is_list(Config) ->
@@ -161,6 +169,64 @@ serve_tolerates_dead_view(Config) when is_list(Config) ->
     after
         process_flag(trap_exit, Prev)
     end.
+
+%% A view that pushes and then stops is gone by the time its pushes are handled. Each is
+%% still painted, over the last frame, and the view's 'EXIT' then ends the loop with the
+%% terminal restored once.
+serve_paints_pushes_of_stopped_view(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, view := ViewPid, reader := Reader} = Fixture) ->
+        _Initial = next_out(),
+        ViewPid ! {arizona_view, ~"farewell", tick},
+        ViewPid ! {arizona_drain, 0},
+        ok = await_down(Fixture),
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        [Ticked, Farewell, Teardown] = collect_frames(),
+        ?assert(contains(Ticked, ~"tick")),
+        ?assert(contains(Farewell, ~"goodbye")),
+        ?assert(contains(Farewell, ~"count 0")),
+        ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), Teardown)
+    end).
+
+%% A key read queued behind the view's end has no view to reach: the loop goes on to the
+%% 'EXIT' instead of raising noproc out of serve/2.
+serve_survives_key_to_stopped_view(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, view := ViewPid, reader := Reader} = Fixture) ->
+        _Initial = next_out(),
+        self() ! {term_input, ~"j"},
+        ViewPid ! {arizona_drain, 0},
+        ok = await_down(Fixture),
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        Frames = collect_frames(),
+        ?assert(lists:any(fun(Frame) -> contains(Frame, ~"goodbye") end, Frames)),
+        ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), lists:last(Frames))
+    end).
+
+%% The view stops while the key's call is waiting on it, so the call exits with the view's
+%% own reason rather than noproc. The view is suspended until the call is queued behind the
+%% drain, which forces that order.
+serve_survives_view_stopping_under_a_key(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, view := ViewPid, reader := Reader}) ->
+        _Initial = next_out(),
+        ok = sys:suspend(ViewPid),
+        ViewPid ! {arizona_drain, 0},
+        Resumer = spawn_link(fun() -> resume_once_called(ViewPid) end),
+        self() ! {term_input, ~"j"},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        true = unlink(Resumer),
+        Frames = collect_frames(),
+        ?assert(lists:any(fun(Frame) -> contains(Frame, ~"goodbye") end, Frames)),
+        ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), lists:last(Frames))
+    end).
+
+%% A view that stops between its mount and the first paint has no frame yet: the session
+%% still starts, so its farewell is painted and the terminal restored.
+serve_paints_farewell_of_view_stopped_at_mount(Config) when is_list(Config) ->
+    with_farewell(#{drain_on_mount => true}, fun(#{session := Session, reader := Reader}) ->
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        [_Setup, Farewell, Teardown] = collect_frames(),
+        ?assert(contains(Farewell, ~"goodbye")),
+        ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), Teardown)
+    end).
 
 %% --------------------------------------------------------------------
 %% Read shape -- the reader forwards a codepoint list, not a byte binary.
@@ -243,15 +309,39 @@ serve_fixture() ->
         rmon => monitor(process, Reader)
     }.
 
-%% A demo session whose Out sends each frame to the test process, plus a stand-in reader.
+%% Run `Fun` with a session of the farewell view, trapping exits as the tty's run/3 does.
+with_farewell(Bindings, Fun) ->
+    Prev = process_flag(trap_exit, true),
+    try
+        Fun(capture_fixture(arizona_term_farewell, Bindings))
+    after
+        process_flag(trap_exit, Prev)
+    end.
+
+%% The view's pushes and its 'EXIT' are all in the mailbox once its 'DOWN' is.
+await_down(#{view := ViewPid, vmon := VMon}) ->
+    true = down_within(VMon, ViewPid),
+    ok.
+
+%% The drain and the caller's request are both queued.
+resume_once_called(ViewPid) ->
+    case process_info(ViewPid, message_queue_len) of
+        {message_queue_len, Len} when Len >= 2 -> sys:resume(ViewPid);
+        {message_queue_len, _Len} -> resume_once_called(ViewPid)
+    end.
+
+%% A session whose Out sends each frame to the test process, plus a stand-in reader.
 capture_fixture() ->
+    capture_fixture(arizona_term_demo, #{}).
+
+capture_fixture(Handler, Bindings) ->
     Self = self(),
     Out = fun(Io) ->
         Self ! {out, iolist_to_binary(Io)},
         ok
     end,
     {ok, Session} = arizona_terminal_session:start(
-        arizona_term_demo, #{}, arizona_term_demo_driver, [], Out
+        Handler, Bindings, arizona_term_demo_driver, [], Out
     ),
     ViewPid = arizona_terminal_session:pid(Session),
     #{

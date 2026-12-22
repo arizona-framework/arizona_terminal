@@ -147,7 +147,7 @@ init([#{handler := Handler, driver := Driver}]) ->
 Handles non-SSH messages: the one-shot `ssh_channel_up` (records the connection
 and channel), the live process's `{arizona_push, _, _, Effects, _}` updates (timer ticks,
 pubsub) which the session turns into a repaint or a stop, and the linked live
-view's `{'EXIT', _, _}` (ssh channels trap exits, so a crash surfaces as a message
+view's `{'EXIT', _, _}` (ssh channels trap exits, so its end surfaces as a message
 rather than killing the channel) which restores the client's terminal and stops
 the channel, and a dev reload (`{arizona_reloader, reload}`), which remounts the view
 on fresh code. Any other message is ignored, mirroring the local driver's selective
@@ -170,10 +170,10 @@ handle_msg(
 handle_msg(
     {'EXIT', _Pid, _Reason}, #state{session = Session, channel = ChannelId} = State
 ) when Session =/= undefined ->
-    %% The linked live view died abnormally. Without this the exit is swallowed
-    %% and the client is left with a frozen screen (no teardown) until the next
-    %% keystroke crashes with noproc. Restore the terminal via the driver teardown,
-    %% then stop the channel.
+    %% The linked live view ended by itself: a crash, or a stop such as a drain's.
+    %% Without this the exit is swallowed and the client is left with a frozen screen
+    %% (no teardown). Restore the terminal via the driver teardown, then stop the
+    %% channel.
     ok = arizona_terminal_session:teardown(Session),
     {stop, ChannelId, State};
 handle_msg(_Msg, State) ->
@@ -254,9 +254,7 @@ handle_ssh_msg({ssh_cm, _Conn, _Msg}, State) ->
 terminate(_Reason, #state{session = Session}) when Session =/= undefined ->
     %% Stop the live view so it doesn't outlive the channel and linger as a
     %% pubsub subscriber -- the start_link link doesn't fire on a normal stop.
-    %% Tolerate a session whose live view already died (the {'EXIT', _, _} path),
-    %% where arizona_live:stop would otherwise raise noproc.
-    stop_session(Session);
+    arizona_terminal_session:stop(Session);
 terminate(_Reason, _State) ->
     ok.
 
@@ -281,16 +279,6 @@ start_session(Conn, ChannelId, #state{handler = Handler, driver = Driver} = Stat
 
 mount_bindings(#state{rows = Rows, cols = Cols}) ->
     #{term_rows => Rows, term_cols => Cols}.
-
-%% Stop the live view, tolerating one already gone (the {'EXIT', _, _} teardown
-%% path is where the live process is what died); arizona_live:stop would otherwise
-%% raise noproc.
-stop_session(Session) ->
-    try
-        arizona_terminal_session:stop(Session)
-    catch
-        exit:noproc -> ok
-    end.
 
 %% Write to the SSH channel under a finite timeout so a stalled client (one that
 %% stops extending its flow-control window) cannot block the channel forever.
