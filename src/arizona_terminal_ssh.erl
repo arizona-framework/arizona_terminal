@@ -92,9 +92,8 @@ production passes real keys and real auth.
 %% A caller's own `max_sessions` in `daemon_opts` overrides this default.
 -define(DEFAULT_MAX_SESSIONS, 100).
 
-%% How long a frame may wait for a client that stops extending its flow-control window.
-%% Unbounded, such a client blocks its channel for as long as it stays connected, while
-%% pushes accumulate behind the write.
+%% How long a client may take to accept a frame. Unbounded, one that stops reading blocks
+%% its channel for as long as it stays connected, while pushes accumulate behind the write.
 -define(SEND_TIMEOUT, 5000).
 
 %% --------------------------------------------------------------------
@@ -114,9 +113,10 @@ start(#{port := Port} = Opts) ->
 
 -doc """
 Builds the `m:ssh` daemon options for `start/1`: the framework's `ssh_cli` (this
-module as the shell) and `system_dir`, a bounded `max_sessions` default (so a client
-cannot mount unlimited live views), and the caller's `daemon_opts` (typically
-authentication). A caller's own `max_sessions` overrides the default.
+module as the shell) and `system_dir`, the caller's `daemon_opts` (typically
+authentication), and defaults for what these leave out: a bounded `max_sessions` (so a
+client cannot mount unlimited live views), and a `send_timeout` with `send_timeout_close`
+(so one that stops reading its socket is disconnected).
 """.
 -spec daemon_opts(opts()) -> [term()].
 daemon_opts(#{handler := Handler, driver := Driver, system_dir := SystemDir} = Opts) ->
@@ -124,16 +124,18 @@ daemon_opts(#{handler := Handler, driver := Driver, system_dir := SystemDir} = O
     [
         {ssh_cli, {?MODULE, [#{handler => Handler, driver => Driver}]}},
         {system_dir, SystemDir}
-        | max_sessions_default(CallerOpts) ++ CallerOpts
+        | default_opts(CallerOpts) ++ CallerOpts
     ].
 
-%% Prepend the max_sessions cap unless the caller already set one (their value then
-%% wins). Prepending a default the caller can override keeps the cap opt-out.
-max_sessions_default(CallerOpts) ->
-    case proplists:is_defined(max_sessions, CallerOpts) of
-        true -> [];
-        false -> [{max_sessions, ?DEFAULT_MAX_SESSIONS}]
-    end.
+%% The channel's own write limit is not enough for a client that stops reading its socket:
+%% ssh closes a channel through the connection process, which is blocked in that same write.
+default_opts(CallerOpts) ->
+    Defaults = [
+        {max_sessions, ?DEFAULT_MAX_SESSIONS},
+        {send_timeout, ?SEND_TIMEOUT},
+        {send_timeout_close, true}
+    ],
+    [Default || {Key, _} = Default <- Defaults, not proplists:is_defined(Key, CallerOpts)].
 
 %% --------------------------------------------------------------------
 %% ssh_server_channel Callbacks
@@ -280,7 +282,7 @@ start_session(Conn, ChannelId, #state{handler = Handler, driver = Driver} = Stat
 mount_bindings(#state{rows = Rows, cols = Cols}) ->
     #{term_rows => Rows, term_cols => Cols}.
 
-%% Write to the SSH channel, or end it when the client has taken none of it in time. The
+%% Write to the SSH channel, or end it when the client has not taken the frame in time. The
 %% write runs in a process of its own because `ssh_connection:send/5` does not apply its
 %% timeout to data held back by the client's window. Type 0 is normal channel data. A send
 %% error (a closing channel) is swallowed -- the matching `closed` event stops the session.

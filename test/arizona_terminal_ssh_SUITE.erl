@@ -13,7 +13,7 @@
 -export([disconnect_removes_subscriber/1]).
 -export([live_view_crash_tears_down/1]).
 -export([stopping_view_says_goodbye/1]).
--export([stalled_client_ends_channel/1]).
+-export([stalled_clients_end_their_channels/1]).
 -export([daemon_opts_bounds_sessions/1]).
 -export([data_before_shell_keeps_channel/1]).
 -export([window_change_before_shell_sizes_view/1]).
@@ -39,7 +39,7 @@ all() ->
         disconnect_removes_subscriber,
         live_view_crash_tears_down,
         stopping_view_says_goodbye,
-        stalled_client_ends_channel,
+        stalled_clients_end_their_channels,
         daemon_opts_bounds_sessions,
         data_before_shell_keeps_channel,
         window_change_before_shell_sizes_view,
@@ -168,7 +168,7 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     {Daemon, Port} = start_farewell_daemon(Config),
     {Conn, _Ch} = connect(Port),
     _ = recv_until(Conn, ~"count 0", 3000),
-    LivePid = live_view(arizona_term_farewell),
+    LivePid = new_farewell_view([]),
     {links, [Channel]} = process_info(LivePid, links),
     Mon = monitor(process, LivePid),
     ok = sys:suspend(Channel),
@@ -183,32 +183,42 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     ok = ssh:close(Conn),
     ok = ssh:stop_daemon(Daemon).
 
-stalled_client_ends_channel(Config) when is_list(Config) ->
-    %% A client that stops extending its flow-control window blocks the channel's writes.
-    %% The channel gives up on it, and its view goes with it, rather than waiting for as
-    %% long as the client stays connected. Nothing answers this client's 60-byte window.
+stalled_clients_end_their_channels(Config) when is_list(Config) ->
+    %% A client that stops reading blocks its channel's writes. The channel gives up on it,
+    %% and its view is stopped with it, rather than waiting for as long as the client stays
+    %% connected. Three ways to stall, waited on together.
     {Daemon, Port} = start_farewell_daemon(Config),
-    {ok, Conn} = ssh:connect("localhost", Port, connect_opts()),
-    {ok, Ch} = ssh_connection:session_channel(Conn, 60, 60, 5000),
-    ok = ssh_connection:shell(Conn, Ch),
-    _ = recv_until(Conn, ~"count 0", 3000),
-    LivePid = live_view(arizona_term_farewell),
-    {links, [Channel]} = process_info(LivePid, links),
-    ViewMon = monitor(process, LivePid),
-    ChannelMon = monitor(process, Channel),
+    %% Nothing extends these clients' flow-control windows: one fills after some frames,
+    %% the other on the first paint, before the channel has a session.
+    {Conn1, View1} = connect_window(Port, 60, []),
+    _ = recv_until(Conn1, ~"count 0", 3000),
+    {Conn2, View2} = connect_window(Port, 5, [View1]),
+    %% This one has window to spare but stops reading its socket.
+    {Conn3, View3} = connect_window(Port, 16#3FFFFFFF, [View1, View2]),
+    _ = recv_until(Conn3, ~"count 0", 3000),
+    ok = sys:suspend(Conn3),
+    Stalled = [monitor_channel(View) || View <- [View1, View2, View3]],
     lists:foreach(
-        fun(_N) -> LivePid ! {arizona_view, ~"farewell", tick} end, lists:seq(1, 10)
+        fun(_N) -> View1 ! {arizona_view, ~"farewell", tick} end, lists:seq(1, 10)
     ),
-    receive
-        {'DOWN', ChannelMon, process, Channel, Reason} ->
-            ?assertEqual({shutdown, client_stalled}, Reason)
-    after 15000 -> ct:fail(channel_still_blocked)
-    end,
-    receive
-        {'DOWN', ViewMon, process, LivePid, _Reason} -> ok
-    after 3000 -> ct:fail(view_still_running)
-    end,
-    ok = ssh:close(Conn),
+    Line = binary:copy(~"x", 1024 * 1024),
+    lists:foreach(
+        fun(_N) -> View3 ! {arizona_view, ~"farewell", {log, Line}} end, lists:seq(1, 40)
+    ),
+    [{Channel1, _, _} | _] = Stalled,
+    Writer = await_writer(Channel1),
+    WriterMon = monitor(process, Writer),
+    lists:foreach(
+        fun({Channel, ChannelMon, {View, ViewMon}}) ->
+            _ = await_down(Channel, ChannelMon),
+            %% Stopped, so its unmount/1 ran, rather than killed by its link.
+            ?assertEqual(normal, await_down(View, ViewMon))
+        end,
+        Stalled
+    ),
+    _ = await_down(Writer, WriterMon),
+    ok = sys:resume(Conn3),
+    ok = lists:foreach(fun ssh:close/1, [Conn1, Conn2, Conn3]),
     ok = ssh:stop_daemon(Daemon).
 
 daemon_opts_bounds_sessions(Config) when is_list(Config) ->
@@ -223,7 +233,11 @@ daemon_opts_bounds_sessions(Config) when is_list(Config) ->
     ?assertEqual("sysdir", proplists:get_value(system_dir, Opts)),
     %% A caller's own max_sessions overrides the default -- exactly one entry (theirs).
     Opts2 = arizona_terminal_ssh:daemon_opts(Base#{daemon_opts => [{max_sessions, 3}]}),
-    ?assertEqual([3], [N || {max_sessions, N} <- Opts2]).
+    ?assertEqual([3], [N || {max_sessions, N} <- Opts2]),
+    %% So do its own socket send limits.
+    ?assertEqual([5000], [N || {send_timeout, N} <- Opts]),
+    Opts3 = arizona_terminal_ssh:daemon_opts(Base#{daemon_opts => [{send_timeout, 9}]}),
+    ?assertEqual([9], [N || {send_timeout, N} <- Opts3]).
 
 data_before_shell_keeps_channel(Config) when is_list(Config) ->
     %% The pty-req -- not the shell request -- is what makes the ssh server spawn
@@ -301,10 +315,36 @@ reload_remounts_in_place(Config) when is_list(Config) ->
 %% Helpers
 %% --------------------------------------------------------------------
 
-%% The one live process running `Handler`, found by the label it gives itself.
-live_view(Handler) ->
-    [Pid] = [P || P <- processes(), proc_lib:get_label(P) =:= {arizona_live, Handler}],
+%% The farewell view that is not one of `Known`, found by the label it gives itself.
+new_farewell_view(Known) ->
+    Views = fun() ->
+        [P || P <- processes(), proc_lib:get_label(P) =:= {arizona_live, arizona_term_farewell}]
+    end,
+    ok = wait_until(fun() -> length(Views() -- Known) =:= 1 end),
+    [Pid] = Views() -- Known,
     Pid.
+
+connect_window(Port, Window, Known) ->
+    {ok, Conn} = ssh:connect("localhost", Port, connect_opts()),
+    {ok, Ch} = ssh_connection:session_channel(Conn, Window, min(Window, 32768), 5000),
+    ok = ssh_connection:shell(Conn, Ch),
+    {Conn, new_farewell_view(Known)}.
+
+monitor_channel(View) ->
+    {links, [Channel]} = process_info(View, links),
+    {Channel, monitor(process, Channel), {View, monitor(process, View)}}.
+
+%% The process doing a channel's blocked write.
+await_writer(Channel) ->
+    ok = wait_until(fun() -> process_info(Channel, monitors) =/= {monitors, []} end),
+    {monitors, [{process, Writer}]} = process_info(Channel, monitors),
+    Writer.
+
+await_down(Pid, Mon) ->
+    receive
+        {'DOWN', Mon, process, Pid, Reason} -> Reason
+    after 15000 -> ct:fail({still_running, Pid})
+    end.
 
 %% Wait until exactly one subscriber has been added to the demo channel since
 %% `Before`, returning its pid (the live view the just-connected channel mounted).

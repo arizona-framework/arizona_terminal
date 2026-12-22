@@ -34,6 +34,8 @@ handle_event(~"key", _Payload, Bindings) ->
 -spec handle_info(term(), az:bindings()) -> az:handle_info_ret().
 handle_info(tick, Bindings) ->
     {count(Bindings), #{}, [arizona_term_demo_effects:log(~"tick")]};
+handle_info({log, Line}, Bindings) ->
+    {Bindings, #{}, [arizona_term_demo_effects:log(Line)]};
 handle_info(arizona_connected, Bindings) ->
     {Bindings, #{}, []}.
 
