@@ -26,6 +26,8 @@
 -export([failed_start_leaves_nothing/1]).
 -export([failed_output_stops_view/1]).
 -export([quit_on_reload_stops_view/1]).
+-export([raising_driver_restores_terminal/1]).
+-export([failed_start_leaves_no_reload/1]).
 -export([serve_forwards_wide_codepoint_list/1]).
 -export([serve_remounts_on_reload/1]).
 -export([serve_ignores_reload_without_reloader/1]).
@@ -65,6 +67,8 @@ all() ->
         failed_start_leaves_nothing,
         failed_output_stops_view,
         quit_on_reload_stops_view,
+        raising_driver_restores_terminal,
+        failed_start_leaves_no_reload,
         serve_forwards_wide_codepoint_list,
         serve_remounts_on_reload,
         serve_ignores_reload_without_reloader
@@ -416,6 +420,39 @@ quit_on_reload_stops_view(Config) when is_list(Config) ->
         ok = arizona_terminal_session:stop(Session)
     end).
 
+%% The output still works when the driver is what raised, so the terminal is restored
+%% before the exception reaches the caller.
+raising_driver_restores_terminal(Config) when is_list(Config) ->
+    Self = self(),
+    {ok, Session} = arizona_terminal_session:start(
+        arizona_term_farewell, #{}, arizona_term_raise_driver, [], fun(Io) ->
+            Self ! {out, iolist_to_binary(Io)},
+            ok
+        end
+    ),
+    _Initial = next_out(),
+    ?assertError(function_clause, arizona_terminal_session:handle_key(Session, ~"k")),
+    ?assertEqual([~"raise-driver-teardown"], collect_frames()),
+    Effects = [arizona_term_demo_effects:quit()],
+    ?assertError(function_clause, arizona_terminal_session:handle_push(Session, Effects)),
+    ?assertEqual([~"raise-driver-teardown"], collect_frames()),
+    ok = arizona_terminal_session:stop(Session).
+
+%% A reload can land until the start has left the topic, so those are dropped after that.
+%% The suspended pubsub holds the leave back until one has landed behind the view's end.
+failed_start_leaves_no_reload(Config) when is_list(Config) ->
+    with_reloader(fun() ->
+        Self = self(),
+        Fail = fun(_Io) ->
+            ok = sys:suspend(arizona_pubsub),
+            _ = spawn_link(fun() -> reload_during_leave(Self) end),
+            exit(output_failed)
+        end,
+        ?assertExit(output_failed, start_farewell(#{}, Fail)),
+        ?assertNot(lists:member(Self, arizona_pubsub:subscribers(arizona_reloader))),
+        ?assertEqual([], [Reload || {arizona_reloader, reload} = Reload <- mailbox()])
+    end).
+
 %% --------------------------------------------------------------------
 %% Read shape -- the reader forwards a codepoint list, not a byte binary.
 %% --------------------------------------------------------------------
@@ -599,6 +636,17 @@ collect_frames() ->
     receive
         {out, Bin} -> [Bin | collect_frames()]
     after 0 -> []
+    end.
+
+%% Sends `Pid` a reload once its leave is queued at the suspended pubsub.
+reload_during_leave(Pid) ->
+    {messages, Messages} = process_info(whereis(arizona_pubsub), messages),
+    case [Call || {'$gen_call', {From, _Tag}, _Request} = Call <- Messages, From =:= Pid] of
+        [] ->
+            reload_during_leave(Pid);
+        [_Leave] ->
+            Pid ! {arizona_reloader, reload},
+            sys:resume(arizona_pubsub)
     end.
 
 contains(Frame, Sub) ->

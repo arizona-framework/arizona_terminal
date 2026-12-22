@@ -26,7 +26,8 @@ The owning process must also:
   returns `{cont, Session}` as usual.
 - handle these messages in arrival order: taking the `'EXIT'` first loses the last effects.
 - call `stop/1` after a `quit` from `handle_key/2`, `handle_push/2` or `handle_reload/1,2`,
-  which have emitted the teardown but leave the view running.
+  or once one of them raised. The teardown is emitted by then, unless it was the output
+  function that raised: nothing more can be written.
 
 In dev mode (`arizona_reloader:enabled/0`) the owning process joins the reloader topic,
 and `handle_reload/1,2` remounts the view on fresh code in place: a fun held in the view's
@@ -127,7 +128,10 @@ repainted. A read that maps to nothing returns `{cont, Session}` without repaint
 """.
 -spec handle_key(session(), string() | binary()) -> {cont, session()} | quit.
 handle_key(#session{driver = Driver, dstate = DState} = Session, Input) ->
-    {Commands, DState1} = call_keys(Driver, to_binary(Input), DState),
+    {Commands, DState1} = on_raise(
+        fun() -> call_keys(Driver, to_binary(Input), DState) end,
+        fun() -> do_teardown(Session) end
+    ),
     Session1 = Session#session{dstate = DState1},
     case lists:member(stop, Commands) of
         true ->
@@ -165,15 +169,16 @@ fresh one from `Bindings` (a transport passes its current connection context, e.
 latest `term_rows`/`term_cols`), then repaints it. The view's state resets, as a browser
 page's does on reload. Further reloads already queued are folded into this one, and so
 are pushes the old view queued, which describe a view that no longer exists. Returns
-`quit` if the driver stops on the repaint. Raises when the fresh view's mount does, with
-the teardown emitted: there is no view left to serve. A session that did not join the reloader
-topic (the reloader was not enabled when it started) ignores it.
+`quit` if the driver stops on the repaint. Raises when the fresh view's mount or its
+repaint does; no view is left to serve then. A session that did not join the reloader topic
+(the reloader was not enabled when it started) ignores it.
 """.
 -spec handle_reload(session(), arizona_template:bindings()) -> {cont, session()} | quit.
 handle_reload(#session{reloader = false} = Session, _Bindings) ->
     {cont, Session};
 handle_reload(#session{pid = OldPid, handler = Handler} = Session, Bindings) ->
     ok = stop_view(OldPid),
+    ok = flush_reloads(),
     {Pid, ViewId} = on_raise(
         fun() -> mount(Handler, Bindings) end, fun() -> do_teardown(Session) end
     ),
@@ -268,8 +273,18 @@ on_raise(Fun, Cleanup) ->
 join_reloader(true) -> arizona_reloader:join(self());
 join_reloader(false) -> ok.
 
-leave_reloader(true) -> arizona_reloader:leave(self());
-leave_reloader(false) -> ok.
+%% Flushed once left, so only a broadcast under way as this left can still arrive.
+leave_reloader(true) ->
+    ok = arizona_reloader:leave(self()),
+    flush_reloads();
+leave_reloader(false) ->
+    ok.
+
+flush_reloads() ->
+    receive
+        {arizona_reloader, reload} -> flush_reloads()
+    after 0 -> ok
+    end.
 
 %% Any exit means the view is gone, which is all a stop asks for: noproc when it had
 %% already ended, its own reason when it was ending as the stop reached it. Unlinked first,
@@ -286,7 +301,6 @@ stop_view(Pid) ->
 
 flush(Pid) ->
     receive
-        {arizona_reloader, reload} -> flush(Pid);
         {'EXIT', Pid, _Reason} -> flush(Pid);
         {arizona_push, _ViewId, _Ops, _Effects, _Observed} -> flush(Pid)
     after 0 -> ok
@@ -341,7 +355,10 @@ call_view(Pid, Call, Gone) ->
 repaint(Session, Effects) ->
     #session{pid = Pid, driver = Driver, dstate = DState, frame = LastFrame, out = Out} = Session,
     Frame = render_frame(Pid, LastFrame),
-    {Output, Next, DState1} = call_paint(Driver, Frame, Effects, DState),
+    {Output, Next, DState1} = on_raise(
+        fun() -> call_paint(Driver, Frame, Effects, DState) end,
+        fun() -> do_teardown(Session) end
+    ),
     ok = Out(Output),
     Session1 = Session#session{dstate = DState1, frame = Frame},
     case Next of
