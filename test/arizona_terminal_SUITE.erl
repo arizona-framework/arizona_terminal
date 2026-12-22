@@ -89,8 +89,8 @@ initial_paint_stop_quits(Config) when is_list(Config) ->
         Self ! {out, iolist_to_binary(Iodata)},
         ok
     end,
-    %% The live view is linked to this process, so trapping exits both proves it
-    %% was stopped and yields its pid.
+    %% The view subscribes to `demo` at mount, so no new subscriber means it was stopped.
+    Subscribers = arizona_pubsub:subscribers(demo),
     Prev = process_flag(trap_exit, true),
     try
         ?assertEqual(
@@ -100,10 +100,8 @@ initial_paint_stop_quits(Config) when is_list(Config) ->
             )
         ),
         ?assert(contains(collect_out(), ~"stop-driver-teardown")),
-        receive
-            {'EXIT', _LivePid, normal} -> ok
-        after 2000 -> ct:fail(live_view_not_stopped)
-        end
+        ?assertEqual(Subscribers, arizona_pubsub:subscribers(demo)),
+        ?assertEqual({messages, []}, process_info(self(), messages))
     after
         process_flag(trap_exit, Prev)
     end.

@@ -64,6 +64,7 @@ production passes real keys and real auth.
 -record(state, {
     handler :: module(),
     driver :: module(),
+    send_timeout :: timeout(),
     conn :: ssh:connection_ref() | undefined,
     channel :: ssh:channel_id() | undefined,
     rows :: pos_integer(),
@@ -92,9 +93,8 @@ production passes real keys and real auth.
 %% A caller's own `max_sessions` in `daemon_opts` overrides this default.
 -define(DEFAULT_MAX_SESSIONS, 100).
 
-%% Finite per-frame send timeout. With the ssh default of `infinity`, a client that
-%% stops extending its flow-control window blocks the channel forever while pushes
-%% accumulate (unbounded memory). A finite timeout bounds each send instead.
+%% How long a client may take to accept a frame. Unbounded, one that stops reading blocks
+%% its channel for as long as it stays connected, while pushes accumulate behind the write.
 -define(SEND_TIMEOUT, 5000).
 
 %% --------------------------------------------------------------------
@@ -114,40 +114,56 @@ start(#{port := Port} = Opts) ->
 
 -doc """
 Builds the `m:ssh` daemon options for `start/1`: the framework's `ssh_cli` (this
-module as the shell) and `system_dir`, a bounded `max_sessions` default (so a client
-cannot mount unlimited live views), and the caller's `daemon_opts` (typically
-authentication). A caller's own `max_sessions` overrides the default.
+module as the shell) and `system_dir`, the caller's `daemon_opts` (typically
+authentication), and defaults for what these leave out: a bounded `max_sessions` (so a
+client cannot mount unlimited live views), and a `send_timeout` of 5 seconds with
+`send_timeout_close`.
+
+`send_timeout` is how long a client may take to accept a frame. One that takes longer has
+its channel closed, or its whole connection when it is the socket that is blocked. Raise it
+for views that paint faster than a slow client's link carries.
 """.
 -spec daemon_opts(opts()) -> [term()].
 daemon_opts(#{handler := Handler, driver := Driver, system_dir := SystemDir} = Opts) ->
     CallerOpts = maps:get(daemon_opts, Opts, []),
+    SendTimeout = proplists:get_value(send_timeout, CallerOpts, ?SEND_TIMEOUT),
+    ShellOpts = #{handler => Handler, driver => Driver, send_timeout => SendTimeout},
     [
-        {ssh_cli, {?MODULE, [#{handler => Handler, driver => Driver}]}},
+        {ssh_cli, {?MODULE, [ShellOpts]}},
         {system_dir, SystemDir}
-        | max_sessions_default(CallerOpts) ++ CallerOpts
+        | default_opts(CallerOpts) ++ CallerOpts
     ].
 
-%% Prepend the max_sessions cap unless the caller already set one (their value then
-%% wins). Prepending a default the caller can override keeps the cap opt-out.
-max_sessions_default(CallerOpts) ->
-    case proplists:is_defined(max_sessions, CallerOpts) of
-        true -> [];
-        false -> [{max_sessions, ?DEFAULT_MAX_SESSIONS}]
-    end.
+%% The channel's own write limit is not enough for a client that stops reading its socket:
+%% ssh closes a channel through the connection process, which is blocked in that same write.
+default_opts(CallerOpts) ->
+    Defaults = [
+        {max_sessions, ?DEFAULT_MAX_SESSIONS},
+        {send_timeout, ?SEND_TIMEOUT},
+        {send_timeout_close, true}
+    ],
+    [Default || {Key, _} = Default <- Defaults, not proplists:is_defined(Key, CallerOpts)].
 
 %% --------------------------------------------------------------------
 %% ssh_server_channel Callbacks
 %% --------------------------------------------------------------------
 
--spec init([#{handler := module(), driver := module()}]) -> {ok, state()}.
-init([#{handler := Handler, driver := Driver}]) ->
-    {ok, #state{handler = Handler, driver = Driver, rows = ?DEFAULT_ROWS, cols = ?DEFAULT_COLS}}.
+-spec init([#{handler := module(), driver := module(), send_timeout := timeout()}]) ->
+    {ok, state()}.
+init([#{handler := Handler, driver := Driver, send_timeout := SendTimeout}]) ->
+    {ok, #state{
+        handler = Handler,
+        driver = Driver,
+        send_timeout = SendTimeout,
+        rows = ?DEFAULT_ROWS,
+        cols = ?DEFAULT_COLS
+    }}.
 
 -doc """
 Handles non-SSH messages: the one-shot `ssh_channel_up` (records the connection
 and channel), the live process's `{arizona_push, _, _, Effects, _}` updates (timer ticks,
 pubsub) which the session turns into a repaint or a stop, and the linked live
-view's `{'EXIT', _, _}` (ssh channels trap exits, so a crash surfaces as a message
+view's `{'EXIT', _, _}` (ssh channels trap exits, so its end surfaces as a message
 rather than killing the channel) which restores the client's terminal and stops
 the channel, and a dev reload (`{arizona_reloader, reload}`), which remounts the view
 on fresh code. Any other message is ignored, mirroring the local driver's selective
@@ -170,10 +186,10 @@ handle_msg(
 handle_msg(
     {'EXIT', _Pid, _Reason}, #state{session = Session, channel = ChannelId} = State
 ) when Session =/= undefined ->
-    %% The linked live view died abnormally. Without this the exit is swallowed
-    %% and the client is left with a frozen screen (no teardown) until the next
-    %% keystroke crashes with noproc. Restore the terminal via the driver teardown,
-    %% then stop the channel.
+    %% The linked live view ended by itself: a crash, or a stop such as a drain's.
+    %% Without this the exit is swallowed and the client is left with a frozen screen
+    %% (no teardown). Restore the terminal via the driver teardown, then stop the
+    %% channel.
     ok = arizona_terminal_session:teardown(Session),
     {stop, ChannelId, State};
 handle_msg(_Msg, State) ->
@@ -254,9 +270,7 @@ handle_ssh_msg({ssh_cm, _Conn, _Msg}, State) ->
 terminate(_Reason, #state{session = Session}) when Session =/= undefined ->
     %% Stop the live view so it doesn't outlive the channel and linger as a
     %% pubsub subscriber -- the start_link link doesn't fire on a normal stop.
-    %% Tolerate a session whose live view already died (the {'EXIT', _, _} path),
-    %% where arizona_live:stop would otherwise raise noproc.
-    stop_session(Session);
+    arizona_terminal_session:stop(Session);
 terminate(_Reason, _State) ->
     ok.
 
@@ -275,31 +289,27 @@ apply_session_result({cont, Session}, _ChannelId, State) ->
 
 %% Mount the live view with the channel as its transport. The output function
 %% writes frames to the SSH channel; the driver owns cursor/screen setup+teardown.
-start_session(Conn, ChannelId, #state{handler = Handler, driver = Driver} = State) ->
-    Out = fun(Iodata) -> send(Conn, ChannelId, Iodata) end,
+start_session(Conn, ChannelId, State) ->
+    #state{handler = Handler, driver = Driver, send_timeout = Timeout} = State,
+    Out = fun(Iodata) -> send(Conn, ChannelId, Iodata, Timeout) end,
     arizona_terminal_session:start(Handler, mount_bindings(State), Driver, [], Out).
 
 mount_bindings(#state{rows = Rows, cols = Cols}) ->
     #{term_rows => Rows, term_cols => Cols}.
 
-%% Stop the live view, tolerating one already gone (the {'EXIT', _, _} teardown
-%% path is where the live process is what died); arizona_live:stop would otherwise
-%% raise noproc.
-stop_session(Session) ->
-    try
-        arizona_terminal_session:stop(Session)
-    catch
-        exit:noproc -> ok
-    end.
-
-%% Write to the SSH channel under a finite timeout so a stalled client (one that
-%% stops extending its flow-control window) cannot block the channel forever.
-%% Type 0 is normal channel data. A send error (a closing channel, or a timeout on
-%% a stalled peer) is swallowed -- the matching `closed` event stops the session.
-send(Conn, ChannelId, Iodata) ->
-    case ssh_connection:send(Conn, ChannelId, 0, Iodata, ?SEND_TIMEOUT) of
-        ok -> ok;
-        {error, _Reason} -> ok
+%% Write to the SSH channel, or end it when the client has not taken the frame in time. The
+%% write runs in a process of its own because `ssh_connection:send/5` does not apply its
+%% timeout to data held back by the client's window. Type 0 is normal channel data. A send
+%% error (a closing channel) is swallowed -- the matching `closed` event stops the session.
+send(Conn, ChannelId, Iodata, Timeout) ->
+    {Writer, Mon} = spawn_monitor(fun() ->
+        ssh_connection:send(Conn, ChannelId, 0, Iodata, infinity)
+    end),
+    receive
+        {'DOWN', Mon, process, Writer, _Reason} -> ok
+    after Timeout ->
+        true = exit(Writer, kill),
+        exit({shutdown, client_stalled})
     end.
 
 reply(_Conn, _ChannelId, false) ->

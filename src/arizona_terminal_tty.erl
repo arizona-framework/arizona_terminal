@@ -40,7 +40,11 @@ arizona_terminal_tty:start(my_terminal_view, #{}, my_terminal_driver).
 -doc """
 Mounts `Handler` as a `?terminal` live view driven by `Driver`
 (an `arizona_terminal_driver`) and runs the local terminal event loop until the
-user quits.
+user quits, the input ends or the view ends by itself. A view that crashed is only
+logged: `start/3` returns `ok` for it too. A `mount/1` that raises does so here.
+
+The session runs in the calling process and reads its whole mailbox until it ends: it drops
+messages it does not know, and an abnormal `'EXIT'` of any linked process ends it.
 """.
 -spec start(module(), arizona_template:bindings(), module()) -> ok.
 start(Handler, Bindings, Driver) ->
@@ -109,46 +113,58 @@ run(Handler, Bindings, Driver) ->
 -spec serve(arizona_terminal_session:session(), pid()) -> ok.
 serve(Session, Reader) ->
     try
-        loop(Session)
+        loop(Session, Reader)
     after
-        ok = stop_session(Session),
-        true = exit(Reader, kill)
+        ok = arizona_terminal_session:stop(Session),
+        ok = stop_reader(Reader)
     end.
 
-%% Stop the live view backing the session, tolerating one that has already exited
-%% (the `{'EXIT', _, _}` loop path is where the live process is what died);
-%% `gen_server:stop/1` would otherwise raise `noproc`.
--spec stop_session(arizona_terminal_session:session()) -> ok.
-stop_session(Session) ->
-    try
-        arizona_terminal_session:stop(Session)
-    catch
-        exit:noproc -> ok
+%% Unlinked first: the caller's trap_exit flag is restored next, and the reader's `killed`
+%% would then kill it. Its messages go too, once it can send no more: a key typed at this
+%% session is not input for the caller's next one.
+stop_reader(Reader) ->
+    Mon = monitor(process, Reader),
+    true = unlink(Reader),
+    true = exit(Reader, kill),
+    receive
+        {'DOWN', Mon, process, Reader, _Reason} -> flush_reader(Reader)
     end.
 
-loop(Session) ->
+flush_reader(Reader) ->
+    receive
+        {term_input, _Input} -> flush_reader(Reader);
+        {'EXIT', Reader, _Reason} -> flush_reader(Reader)
+    after 0 -> ok
+    end.
+
+loop(Session, Reader) ->
     receive
         {term_input, eof} ->
-            ok;
+            arizona_terminal_session:teardown(Session);
         {term_input, Chars} ->
             case arizona_terminal_session:handle_key(Session, Chars) of
                 quit -> ok;
-                {cont, Session1} -> loop(Session1)
+                {cont, Session1} -> loop(Session1, Reader)
             end;
         {arizona_push, _ViewId, _Ops, Effects, _Observed} ->
             %% Timer tick or pubsub broadcast updated the view -- redraw the status
             %% block, streaming any log lines above it.
             case arizona_terminal_session:handle_push(Session, Effects) of
                 quit -> ok;
-                {cont, Session1} -> loop(Session1)
+                {cont, Session1} -> loop(Session1, Reader)
             end;
         {arizona_reloader, reload} ->
             case arizona_terminal_session:handle_reload(Session) of
                 quit -> ok;
-                {cont, Session1} -> loop(Session1)
+                %% A new view to reap: the caller's cleanup only has the one it was given.
+                {cont, Session1} -> serve(Session1, Reader)
             end;
-        {'EXIT', _From, _Reason} ->
-            ok;
+        {'EXIT', From, Reason} ->
+            case ends_session(From, Reason, Session, Reader) of
+                %% No quit path has restored the terminal.
+                true -> arizona_terminal_session:teardown(Session);
+                false -> loop(Session, Reader)
+            end;
         _Other ->
             %% Anything else is not ours to act on, but it must not accumulate:
             %% an unmatched message would sit here for the life of the session,
@@ -158,8 +174,14 @@ loop(Session) ->
             %% replies -- this one does not fold and so never asks for it, but
             %% the SSH driver already tolerates the unexpected and this keeps
             %% the two symmetrical.)
-            loop(Session)
+            loop(Session, Reader)
     end.
+
+%% The loop runs in the caller's process, which may have links of its own. One ending
+%% normally would not have touched it; any other reason would have killed it.
+ends_session(Reader, _Reason, _Session, Reader) -> true;
+ends_session(From, normal, Session, _Reader) -> From =:= arizona_terminal_session:pid(Session);
+ends_session(_From, _Reason, _Session, _Reader) -> true.
 
 read_loop(Owner) ->
     case io:get_chars("", 8) of

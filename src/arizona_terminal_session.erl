@@ -12,10 +12,22 @@ dispatches to the given driver if it exports it, otherwise to
 changes.
 
 It is parameterized by a driver module and an output function `t:out/0`
-(`fun((iodata()) -> ok)`). The owning process becomes the live view's transport: it
-must forward each `{arizona_push, _, _, Effects, _}` it receives to `handle_push/2`, key
-reads to `handle_key/2`, terminal resizes to `resize/3`, and `{arizona_reloader, reload}`
-to `handle_reload/1,2`.
+(`fun((iodata()) -> ok)`), which exits when it can write no more. The owning process
+becomes the live view's transport: it must forward each `{arizona_push, _, _, Effects, _}`
+it receives to `handle_push/2`, key reads to `handle_key/2`, terminal resizes to `resize/3`,
+and `{arizona_reloader, reload}` to `handle_reload/1,2`.
+
+The owning process must also:
+
+- trap exits, and end the session when the live view's `{'EXIT', _, _}` arrives, with
+  `teardown/1` and then `stop/1`. That message is the one sign that the view is over: a
+  view may push effects and stop (a drain, say), so it can be gone by the time a push or a
+  key is handled. Its last effects are then painted over the last frame, and the call
+  returns `{cont, Session}` as usual.
+- handle these messages in arrival order: taking the `'EXIT'` first loses the last effects.
+- call `stop/1` after a `quit` from `handle_key/2`, `handle_push/2` or `handle_reload/1,2`,
+  or once one of them raised. The teardown is emitted by then, unless it was the output
+  function that exited.
 
 In dev mode (`arizona_reloader:enabled/0`) the owning process joins the reloader topic,
 and `handle_reload/1,2` remounts the view on fresh code in place: a fun held in the view's
@@ -47,6 +59,9 @@ fall back on.
     reloader :: boolean(),
     driver :: module(),
     dstate :: term(),
+    %% The last frame rendered, painted again once the view is gone. Empty when it
+    %% stopped before its first.
+    frame :: binary(),
     out :: out()
 }).
 
@@ -70,6 +85,9 @@ The initial paint decides `continue`/`stop` like every other paint: a driver tha
 stops on the very first frame gets `quit` instead of a session, having already
 emitted its teardown. Since the caller never receives a session it could stop,
 `start/5` also stops the live process itself on that path.
+
+Raises when the view's `mount/1` does, when the view ends before it returned, or when the
+driver or `Out` does. The live process is stopped then too.
 """.
 -spec start(Handler, Bindings, Driver, DriverArg, Out) -> {ok, session()} | quit when
     Handler :: module(),
@@ -83,30 +101,24 @@ start(Handler, Bindings, Driver, DriverArg, Out) ->
     %% Joined before the mount, so a reload landing during it still remounts.
     Reloader = arizona_reloader:enabled(),
     ok = join_reloader(Reloader),
-    {Pid, ViewId} = mount(Handler, Bindings),
-    DState0 = call_init(Driver, DriverArg),
-    {Setup, DState1} = call_setup(Driver, DState0),
-    {ok, Frame, _} = arizona_live:render_current(Pid),
-    {Paint, Next, DState2} = call_paint(Driver, Frame, [], DState1),
-    ok = Out([Setup, Paint]),
-    Session = #session{
-        pid = Pid,
-        view_id = ViewId,
-        handler = Handler,
-        bindings = Bindings,
-        reloader = Reloader,
-        driver = Driver,
-        dstate = DState2,
-        out = Out
-    },
-    case Next of
-        continue ->
-            {ok, Session};
-        stop ->
-            ok = do_teardown(Session),
-            ok = stop(Session),
-            quit
-    end.
+    on_raise(
+        fun() ->
+            {Pid, ViewId} = mount(Handler, Bindings),
+            Session = #session{
+                pid = Pid,
+                view_id = ViewId,
+                handler = Handler,
+                bindings = Bindings,
+                reloader = Reloader,
+                driver = Driver,
+                dstate = undefined,
+                frame = <<>>,
+                out = Out
+            },
+            on_raise(fun() -> first_paint(Session, DriverArg) end, fun() -> stop_view(Pid) end)
+        end,
+        fun() -> leave_reloader(Reloader) end
+    ).
 
 -doc """
 Handles a raw key read (a character list from a local TTY, or a byte binary from a
@@ -116,7 +128,10 @@ repainted. A read that maps to nothing returns `{cont, Session}` without repaint
 """.
 -spec handle_key(session(), string() | binary()) -> {cont, session()} | quit.
 handle_key(#session{driver = Driver, dstate = DState} = Session, Input) ->
-    {Commands, DState1} = call_keys(Driver, to_binary(Input), DState),
+    {Commands, DState1} = on_raise(
+        fun() -> call_keys(Driver, to_binary(Input), DState) end,
+        fun() -> do_teardown(Session) end
+    ),
     Session1 = Session#session{dstate = DState1},
     case lists:member(stop, Commands) of
         true ->
@@ -154,19 +169,29 @@ fresh one from `Bindings` (a transport passes its current connection context, e.
 latest `term_rows`/`term_cols`), then repaints it. The view's state resets, as a browser
 page's does on reload. Further reloads already queued are folded into this one, and so
 are pushes the old view queued, which describe a view that no longer exists. Returns
-`quit` if the driver stops on the repaint. A session that did not join the reloader
-topic (the reloader was not enabled when it started) ignores it.
+`quit` if the driver stops on the repaint. Raises when the fresh view's mount or its
+repaint does; no view is left to serve then. A session that did not join the reloader topic
+(the reloader was not enabled when it started) ignores it.
 """.
 -spec handle_reload(session(), arizona_template:bindings()) -> {cont, session()} | quit.
 handle_reload(#session{reloader = false} = Session, _Bindings) ->
     {cont, Session};
 handle_reload(#session{pid = OldPid, handler = Handler} = Session, Bindings) ->
-    %% Unlinked first: transports trap exits and end the session on any 'EXIT'.
-    true = unlink(OldPid),
-    ok = stop_live(OldPid),
-    ok = flush_reload(OldPid),
-    {Pid, ViewId} = mount(Handler, Bindings),
-    repaint(Session#session{pid = Pid, view_id = ViewId, bindings = Bindings}, []).
+    ok = stop_view(OldPid),
+    ok = flush_reloads(),
+    {Pid, ViewId} = on_raise(
+        fun() -> mount(Handler, Bindings) end, fun() -> do_teardown(Session) end
+    ),
+    Session1 = Session#session{pid = Pid, view_id = ViewId, bindings = Bindings},
+    %% Unless this returns a session, the owner is left holding the old one, which cannot
+    %% stop the fresh view.
+    case on_raise(fun() -> repaint(Session1, []) end, fun() -> stop_view(Pid) end) of
+        {cont, _Session2} = Cont ->
+            Cont;
+        quit ->
+            ok = stop_view(Pid),
+            quit
+    end.
 
 -doc """
 Notifies the view of a terminal resize. Sends `{term_resize, Rows, Cols}` to the
@@ -182,13 +207,16 @@ resize(#session{pid = Pid, view_id = ViewId}, Rows, Cols) ->
 -doc """
 Stops the live process backing the session. A transport calls this when its
 connection ends, so the view doesn't outlive the transport (and unsubscribes from
-any pubsub channels). Teardown output is emitted on the quit path, not here -- on a
-disconnect the client is gone, so there's nothing to write to.
+any pubsub channels). A view that already ended is not an error. The messages the session
+left in the calling process (pushes, reloads, the view's `'EXIT'`) are dropped, so they
+cannot act on a later session of the same process. Teardown output is
+emitted on the quit path, not here -- on a disconnect the client is gone, so there's
+nothing to write to.
 """.
 -spec stop(session()) -> ok.
 stop(#session{pid = Pid, reloader = Reloader}) ->
     ok = leave_reloader(Reloader),
-    arizona_live:stop(Pid).
+    stop_view(Pid).
 
 -doc """
 Emits the driver's teardown output (e.g. restoring the cursor) via the session's
@@ -212,28 +240,75 @@ pid(#session{pid = Pid}) ->
 
 mount(Handler, Bindings) ->
     {ok, Pid} = arizona_live:start_link(Handler, Bindings, self(), []),
-    {ok, ViewId, _} = arizona_live:mount(Pid),
+    {ok, ViewId, _} = on_raise(fun() -> arizona_live:mount(Pid) end, fun() -> stop_view(Pid) end),
     {Pid, ViewId}.
+
+first_paint(Session, DriverArg) ->
+    #session{pid = Pid, driver = Driver, out = Out} = Session,
+    DState0 = call_init(Driver, DriverArg),
+    {Setup, DState1} = call_setup(Driver, DState0),
+    Frame = render_frame(Pid, <<>>),
+    {Paint, Next, DState2} = call_paint(Driver, Frame, [], DState1),
+    ok = Out([Setup, Paint]),
+    Session1 = Session#session{dstate = DState2, frame = Frame},
+    case Next of
+        continue ->
+            {ok, Session1};
+        stop ->
+            ok = do_teardown(Session1),
+            ok = stop(Session1),
+            quit
+    end.
+
+%% The result of `Fun`, or what it raised once `Cleanup` has run. What `Cleanup` raises is
+%% dropped: a broken driver often breaks its teardown too, and the first error explains both.
+on_raise(Fun, Cleanup) ->
+    try
+        Fun()
+    catch
+        Class:Reason:Stacktrace ->
+            ok =
+                try
+                    Cleanup()
+                catch
+                    _:_ -> ok
+                end,
+            erlang:raise(Class, Reason, Stacktrace)
+    end.
 
 join_reloader(true) -> arizona_reloader:join(self());
 join_reloader(false) -> ok.
 
-leave_reloader(true) -> arizona_reloader:leave(self());
-leave_reloader(false) -> ok.
+%% Flushed once left, so only a broadcast under way as this left can still arrive.
+leave_reloader(true) ->
+    ok = arizona_reloader:leave(self()),
+    flush_reloads();
+leave_reloader(false) ->
+    ok.
 
-%% A view that already died (its 'EXIT' then sits in the mailbox) is not an error.
-stop_live(Pid) ->
-    try
-        arizona_live:stop(Pid)
-    catch
-        exit:noproc -> ok
+flush_reloads() ->
+    receive
+        {arizona_reloader, reload} -> flush_reloads()
+    after 0 -> ok
     end.
 
-flush_reload(OldPid) ->
+%% Any exit means the view is gone, which is all a stop asks for: noproc when it had
+%% already ended, its own reason when it was ending as the stop reached it. Unlinked first,
+%% so its end is no 'EXIT' to the owning process, which takes one as the session's end.
+stop_view(Pid) ->
+    true = unlink(Pid),
+    ok =
+        try
+            arizona_live:stop(Pid)
+        catch
+            exit:_Reason -> ok
+        end,
+    flush(Pid).
+
+flush(Pid) ->
     receive
-        {arizona_reloader, reload} -> flush_reload(OldPid);
-        {'EXIT', OldPid, _Reason} -> flush_reload(OldPid);
-        {arizona_push, _ViewId, _Ops, _Effects, _Observed} -> flush_reload(OldPid)
+        {'EXIT', Pid, _Reason} -> flush(Pid);
+        {arizona_push, _ViewId, _Ops, _Effects, _Observed} -> flush(Pid)
     after 0 -> ok
     end.
 
@@ -251,17 +326,56 @@ to_binary(Input) when is_list(Input) ->
 dispatch_events(#session{pid = Pid, view_id = ViewId}, Events) ->
     lists:flatmap(
         fun({event, Name, Payload}) ->
-            {ok, _Ops, Effects, _Observed} = arizona_live:handle_event(Pid, ViewId, Name, Payload),
-            Effects
+            call_view(
+                Pid,
+                fun() ->
+                    {ok, _Ops, Effects, _Observed} =
+                        arizona_live:handle_event(Pid, ViewId, Name, Payload),
+                    Effects
+                end,
+                []
+            )
         end,
         Events
     ).
 
-repaint(#session{pid = Pid, driver = Driver, dstate = DState, out = Out} = Session, Effects) ->
-    {ok, Frame, _Observed} = arizona_live:render_current(Pid),
-    {Output, Next, DState1} = call_paint(Driver, Frame, Effects, DState),
-    ok = Out(Output),
-    Session1 = Session#session{dstate = DState1},
+render_frame(Pid, LastFrame) ->
+    call_view(
+        Pid,
+        fun() ->
+            {ok, Frame, _Observed} = arizona_live:render_current(Pid),
+            Frame
+        end,
+        LastFrame
+    ).
+
+%% A call to the view, or `Gone` when it has ended or ends under the call. Its 'EXIT'
+%% reaches the owning process either way, behind any push it sent first.
+call_view(Pid, Call, Gone) ->
+    try
+        Call()
+    catch
+        exit:{_Reason, {gen_server, call, [Pid | _Args]}} -> Gone
+    end.
+
+repaint(Session, Effects) ->
+    #session{pid = Pid, driver = Driver, dstate = DState, frame = LastFrame, out = Out} = Session,
+    Frame = render_frame(Pid, LastFrame),
+    Teardown = fun() -> do_teardown(Session) end,
+    {Output, Next, DState1} = on_raise(
+        fun() -> call_paint(Driver, Frame, Effects, DState) end,
+        Teardown
+    ),
+    %% An error or a throw is about this output alone, such as a byte `io:put_chars/1`
+    %% refuses. After an exit nothing more can be written.
+    ok =
+        try
+            Out(Output)
+        catch
+            Class:Reason:Stacktrace when Class =/= exit ->
+                on_raise(fun() -> erlang:raise(Class, Reason, Stacktrace) end, Teardown)
+        end,
+    Session1 = Session#session{dstate = DState1, frame = Frame},
     case Next of
         stop ->
             do_teardown(Session1),
@@ -283,15 +397,25 @@ call_init(Driver, Arg) ->
     end.
 
 call_keys(Driver, Bytes, DState) ->
-    case erlang:function_exported(Driver, keys, 2) of
-        true -> Driver:keys(Bytes, DState);
-        false -> arizona_terminal_default_driver:keys(Bytes, DState)
+    Keys =
+        case erlang:function_exported(Driver, keys, 2) of
+            true -> Driver:keys(Bytes, DState);
+            false -> arizona_terminal_default_driver:keys(Bytes, DState)
+        end,
+    case Keys of
+        {[], _} -> Keys;
+        {[_ | _], _} -> Keys
     end.
 
 call_paint(Driver, Frame, Effects, DState) ->
-    case erlang:function_exported(Driver, paint, 3) of
-        true -> Driver:paint(Frame, Effects, DState);
-        false -> arizona_terminal_default_driver:paint(Frame, Effects, DState)
+    Paint =
+        case erlang:function_exported(Driver, paint, 3) of
+            true -> Driver:paint(Frame, Effects, DState);
+            false -> arizona_terminal_default_driver:paint(Frame, Effects, DState)
+        end,
+    case Paint of
+        {_, continue, _} -> Paint;
+        {_, stop, _} -> Paint
     end.
 
 call_setup(Driver, DState) ->
