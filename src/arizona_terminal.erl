@@ -7,8 +7,8 @@ with ANSI escape codes, for views rendered into a terminal via `?terminal(...)`.
 Built for a transport that **repaints the whole frame** each update (see
 `arizona_live:render_current/1`) rather than applying diff ops, so unlike the
 HTML and JSON backends it writes **no `az`/slot markers** into the output --
-`az_attr/1`, `text_slot_open/1`, `text_slot_close/0` and `scope_static/3` are
-no-ops. (`text_az/2` still hands out distinct slot ids so the snapshot's
+`az_attr/1`, `content_slot_open/1`, `content_slot_close/0` and `scope_static/3` are
+no-ops. (`content_slot_az/2` still hands out distinct slot ids so the snapshot's
 `d`-list stays well-formed for the diff engine, whose ops the terminal
 transport ignores.)
 
@@ -57,32 +57,33 @@ never sanitized.
 -export([name/1]).
 -export([element_open/1]).
 -export([az_attr/1]).
--export([element_open_end/0]).
+-export([element_open_end/2]).
 -export([element_void_close/0]).
 -export([element_close/1]).
 -export([attr/2]).
 -export([attr_bool/2]).
 -export([attr_command/2]).
--export([attr_dyn_name/1]).
+-export([attr_dynamic_prefix/1]).
 -export([children_sep/0]).
 -export([each_items/1]).
 -export([text_child/1]).
--export([text_az/2]).
--export([text_slot_open/1]).
--export([text_slot_close/0]).
+-export([content_slot_az/2]).
+-export([content_slot_open/1]).
+-export([content_slot_close/0]).
 -export([is_void/1]).
 -export([raw_text_kind/2]).
 -export([content_context/2]).
--export([raw_text/4]).
+-export([neutralize_raw_text/4]).
 -export([scope_static/3]).
 -export([supports_list_patch/0]).
 -export([target/0]).
--export([live_root/0]).
+-export([supports_live_root/0]).
 -export([content_type/0]).
 -export([supports_local/0]).
 -export([single_root_document/0]).
 -export([supports_nodiff_keep/0]).
--export([keyed_item_ops/0]).
+-export([supports_keyed_item_ops/0]).
+-export([format_error/1]).
 -export([implied_attrs/2]).
 -export([boolean_attrs/0]).
 -export([attr_names/0]).
@@ -151,8 +152,8 @@ az_attr(_Az) ->
     %% No diff-target markers: the terminal transport repaints whole frames.
     <<>>.
 
--spec element_open_end() -> binary().
-element_open_end() ->
+-spec element_open_end(binary(), arizona_renderer:content_context()) -> binary().
+element_open_end(_TagName, _Context) ->
     <<>>.
 
 -spec element_void_close() -> binary().
@@ -213,8 +214,8 @@ attr_command(Name, _Cmd) ->
         " -- handle keypresses in the terminal driver, not the template"
     ]).
 
--spec attr_dyn_name(binary()) -> no_return().
-attr_dyn_name(Name) ->
+-spec attr_dynamic_prefix(binary()) -> no_return().
+attr_dynamic_prefix(Name) ->
     reject([
         "?terminal does not support dynamic attribute ",
         quote(Name),
@@ -234,18 +235,18 @@ each_items(Items) ->
 text_child(Text) ->
     Text.
 
--spec text_az(binary(), non_neg_integer()) -> binary().
-text_az(ElemAz, Slot) ->
+-spec content_slot_az(binary(), non_neg_integer()) -> binary().
+content_slot_az(ElemAz, Slot) ->
     %% Distinct id per dynamic slot (markers are absent from the output, but the
     %% snapshot d-list still keys dynamics by az for the diff engine).
     <<ElemAz/binary, "t", (integer_to_binary(Slot))/binary>>.
 
--spec text_slot_open(binary()) -> binary().
-text_slot_open(_Az) ->
+-spec content_slot_open(binary()) -> binary().
+content_slot_open(_Az) ->
     <<>>.
 
--spec text_slot_close() -> binary().
-text_slot_close() ->
+-spec content_slot_close() -> binary().
+content_slot_close() ->
     <<>>.
 
 -spec is_void(arizona_renderer:tag()) -> boolean().
@@ -277,7 +278,7 @@ supports_list_patch() -> false.
 
 target() -> terminal.
 
-live_root() -> false.
+supports_live_root() -> false.
 
 content_type() -> ~"text/plain; charset=utf-8".
 
@@ -287,12 +288,88 @@ single_root_document() -> false.
 
 supports_nodiff_keep() -> false.
 
-keyed_item_ops() -> false.
+supports_keyed_item_ops() -> false.
 
 -spec implied_attrs(arizona_renderer:tag(), [binary()]) -> [].
 implied_attrs(_Tag, _Names) -> [].
 
 boolean_attrs() -> presence.
+
+-doc """
+Words the errors the core raises for a `?terminal` template: the reasons this
+backend's answers let reach it (no raw text, no `?local`, no keyed item ops).
+""".
+-spec format_error(term()) -> string().
+format_error(computed_element_tag) ->
+    "a ?terminal element's tag must be a literal atom or binary: the escapes and the "
+    "newline it stands for are fixed at compile time. Put the choice inside a stable "
+    "element instead: {col, [], [case Kind of title -> {line, [bold], [X]}; _ -> "
+    "{line, [], [X]} end]}, whose branches may be entirely different elements";
+format_error(element_in_comprehension) ->
+    "a list comprehension in a content slot is one plain value, so it cannot hold "
+    "elements. Render a runtime list of lines with ?each: "
+    "?each(fun(X) -> {line, [], [X]} end, ?get(items)). A comprehension of plain "
+    "values is fine";
+format_error(each_body_not_element) ->
+    "an ?each callback over a list must return an element, such as a line, or a list of "
+    "elements. For plain values use a list comprehension or lists:map/2. Put a "
+    "conditional inside an element: fun(X) -> {line, [], [case X of ... end]} end";
+format_error(each_stream_body_not_element) ->
+    "an ?each callback over a stream or map (a 2-arg fun) must return an element, such "
+    "as a line. Wrap the value in one: fun(Item, _Key) -> {line, [], [Item]} end for a "
+    "stream, fun(Key, Value) -> {line, [], [Key, ~\": \", Value]} end for a map";
+format_error(each_stream_body_control_flow) ->
+    "an ?each callback over a stream or map (a 2-arg fun) must return an element, not a "
+    "case, if, begin, try or receive: every item shares one compiled template. Put the "
+    "conditional inside a stable element, where its branches may be entirely different "
+    "elements: fun(Item, _Key) -> {col, [], [case Item of ... end]} end";
+format_error(each_named_fun_multi_clause) ->
+    "a local function given to ?each (fun name/1 or fun name/2) must have a single "
+    "clause: every item shares one compiled template. Collapse the clauses into a case "
+    "inside the returned element: name(X) -> {line, [], [case X of ... end]}";
+format_error(each_named_fun_undefined) ->
+    "the local function given to ?each (fun name/1 or fun name/2) is not defined in this "
+    "module. Define it with a single clause returning an element, or write the callback "
+    "in place: fun(X) -> {line, [], [X]} end";
+format_error(each_remote_fun_ref) ->
+    "an ?each callback cannot be a function of another module (fun mod:name/arity): its "
+    "body is compiled into this template. Write it in place, fun(X) -> {line, [], [X]} "
+    "end, or as a single-clause local function";
+format_error(improper_template_list) ->
+    "the attributes, children and body of a ?terminal template must be proper list "
+    "literals: a list ending in an expression ([A, B | Rest]) has no length to lay out. "
+    "Render a runtime list of lines with ?each, as one item of the list: {col, [], "
+    "[{line, [], [~\"first\"]}, ?each(fun(X) -> {line, [], [X]} end, Rest)]}";
+format_error(LocalReason) when LocalReason =:= local_unsupported; LocalReason =:= local_orphaned ->
+    "?local is state the client owns, and a terminal keeps none: it only shows the "
+    "frames it is sent. Keep the value in the view's bindings and change it from "
+    "handle_event/3, which repaints the frame";
+format_error(nodiff_value) ->
+    "az-nodiff takes no value: write az_nodiff (or 'az-nodiff') alone in the attribute "
+    "list. The element then keeps the content of its first frame";
+format_error(nested_nodiff) ->
+    "az-nodiff belongs on the root element of a template: it keeps the whole template at "
+    "its first frame, not one element of it. Move it to the root, or move the element "
+    "into its own ?terminal or ?stateless template and put az-nodiff on that one's root";
+format_error(effect_in_content) ->
+    "an effect command (such as arizona_terminal_effect:bell()) is not content, so it "
+    "cannot be printed in a frame. Return it from the view's handle_event/3 or "
+    "handle_info/2, and the terminal driver runs it with the next paint. To show a "
+    "command as text, encode it: arizona_effect:encode_json(Cmd)";
+format_error(stream_each_multi_root) ->
+    "an ?each over a stream must return one element per item, not a list of elements or "
+    "bare text. Group them in one element: fun(Item, _Key) -> {col, [], [{line, [], "
+    "[Item]}, {line, [], [~\"--\"]}]} end. The same callback over a map may return several";
+format_error({stateful_in_layout, Mod, Fun, Handler}) ->
+    lists:flatten(
+        io_lib:format(
+            "layout ~ts:~ts/1 embeds ?stateful(~ts, ...), but a layout is printed once "
+            "around the page and no live view stands behind it, so the component would "
+            "never repaint. Use ?stateless in the layout, or move the component into the "
+            "view",
+            [Mod, Fun, Handler]
+        )
+    ).
 
 %% Styles are SGR escapes emitted in order, so a repeated one (two `sgr` escapes) is
 %% meaningful rather than a collision.
@@ -402,15 +479,15 @@ swap_unsafe(<<_, R/binary>>) ->
 
 %% Terminal output has no raw-text elements (raw_text_kind/2 is always `none`), so
 %% no dynamic is ever wrapped in this callback. Required by the behaviour; identity.
--spec raw_text(atom(), binary(), binary(), term()) -> term().
-raw_text(_Tag, _Before, _After, Value) -> Value.
+-spec neutralize_raw_text(arizona_renderer:tag(), binary(), binary(), term()) -> term().
+neutralize_raw_text(_Tag, _Before, _After, Value) -> Value.
 
-%% Unreachable: attr_dyn_name/1 rejects dynamic attributes at compile time, so a
+%% Unreachable: attr_dynamic_prefix/1 rejects dynamic attributes at compile time, so a
 %% ?terminal template never produces a dynamic-attr dynamic to render. Kept to
 %% satisfy the arizona_renderer behaviour; delegates to the same rejection.
 -spec render_attr(binary(), term()) -> no_return().
 render_attr(Name, _Value) ->
-    attr_dyn_name(Name).
+    attr_dynamic_prefix(Name).
 
 %% A frame is repainted from the zipped document, so the wire carries what the
 %% document does.

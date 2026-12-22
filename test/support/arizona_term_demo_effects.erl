@@ -8,12 +8,17 @@ demo's own, interpreted by the demo's terminal runtime. Effects are returned
 from a view's `handle_event/3` / `handle_info/2` and build the same neutral
 `t:arizona_effect:cmd/0` tuple the other targets use.
 """.
+-behaviour(arizona_command_builder).
 
+-export([target/0]).
 -export([log/1]).
 -export([quit/0]).
 
 -ignore_xref([log/1]).
 -ignore_xref([quit/0]).
+
+-spec target() -> terminal.
+target() -> terminal.
 
 -doc """
 Appends a line to the terminal's scrolling log -- the region above the pinned

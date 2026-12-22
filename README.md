@@ -143,12 +143,20 @@ interactive only), and input or a resize arriving before the `shell` request is
 dropped or folded into the mount geometry rather than reaching a session that does not
 exist yet.
 
+A session ends when its view does. `arizona_live:disconnect/2` ends one from the server
+(on a ban, say): its effects are painted, `arizona_terminal_effect` ones included, then the
+terminal is restored and the SSH channel closed. A view stopped by a drain ends the same
+way. The effects are painted over the last frame, so say the last word in an effect: a
+state change made by the handler that ends the view may never be painted.
+
 A view drives the terminal back with **effects** from `arizona_terminal_effect` (the
 `?terminal` analog of `arizona_js` / `arizona_android`): `quit/0` stops the session,
-`set_title/1` sets the terminal title, `bell/0` rings it. The default driver's
-`paint/3` interprets these and repaints in place (no full-screen clear, so no
-flicker). Effects tied to a specific paint model (e.g. a scrolling log above a pinned
-block) stay the concern of a custom driver, like the demo's.
+`set_title/1` sets the terminal title, `bell/0` rings it. They are return values of a
+handler, not content or an attribute: written in a template they are refused at compile
+time. The default driver's `paint/3` interprets these and repaints in place (no
+full-screen clear, so no flicker). Effects tied to a specific paint model (e.g. a
+scrolling log above a pinned block) stay the concern of a custom driver, like the
+demo's.
 
 ## Demos
 

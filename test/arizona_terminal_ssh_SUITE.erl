@@ -19,6 +19,7 @@
 -export([bad_teardown_ends_only_its_channel/1]).
 -export([code_points_are_painted/1]).
 -export([logged_error_holds_nothing_typed/1]).
+-export([disconnected_view_says_goodbye/1]).
 -export([stalled_clients_end_their_channels/1]).
 -export([daemon_opts_bounds_sessions/1]).
 -export([data_before_shell_keeps_channel/1]).
@@ -53,6 +54,7 @@ all() ->
         bad_teardown_ends_only_its_channel,
         logged_error_holds_nothing_typed,
         code_points_are_painted,
+        disconnected_view_says_goodbye,
         stalled_clients_end_their_channels,
         daemon_opts_bounds_sessions,
         data_before_shell_keeps_channel,
@@ -179,14 +181,26 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     %% A view that pushes effects and then stops may be gone before its channel handles
     %% them. The channel is suspended until it is, which forces that order: the client
     %% still gets the farewell, and then its terminal back.
+    end_view(Config, fun(LivePid) ->
+        LivePid ! {arizona_drain, 0},
+        ok
+    end).
+
+disconnected_view_says_goodbye(Config) when is_list(Config) ->
+    %% A view ended from the server, such as on a ban, ends its channel as a drain does.
+    end_view(Config, fun(LivePid) ->
+        arizona_live:disconnect(LivePid, [arizona_term_demo_effects:log(~"goodbye")])
+    end).
+
+end_view(Config, End) ->
     {Daemon, Port} = start_farewell_daemon(Config),
-    {Conn, _Ch} = connect(Port),
+    {Conn, Ch} = connect(Port),
     _ = recv_until(Conn, ~"count 0", 3000),
     LivePid = new_farewell_view([]),
     {links, [Channel]} = process_info(LivePid, links),
     Mon = monitor(process, LivePid),
     ok = sys:suspend(Channel),
-    LivePid ! {arizona_drain, 0},
+    ok = End(LivePid),
     receive
         {'DOWN', Mon, process, LivePid, _Reason} -> ok
     after 3000 -> ct:fail(view_still_running)
@@ -194,6 +208,10 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     ok = sys:resume(Channel),
     Output = recv_until(Conn, iolist_to_binary(io_ansi:cursor_show()), 3000),
     ?assert(contains(Output, ~"goodbye")),
+    receive
+        {ssh_cm, Conn, {closed, Ch}} -> ok
+    after 3000 -> ct:fail(channel_still_open)
+    end,
     ok = ssh:close(Conn),
     ok = ssh:stop_daemon(Daemon).
 

@@ -1,6 +1,7 @@
 -module(arizona_terminal_template_SUITE).
 -moduledoc false.
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("common_test/include/ct.hrl").
 
 %% How the parse transform compiles `?terminal`: the backend's markers, escaping,
 %% styles and the vocabulary it rejects at compile time. Each source names the
@@ -22,9 +23,16 @@
 -export([terminal_event_command_rejected/1]).
 -export([terminal_dynamic_attr_rejected/1]).
 -export([terminal_each_renders/1]).
+-export([terminal_builder_of_other_target_rejected/1]).
+-export([terminal_builder_rejected_outside_terminal/1]).
+-export([errors_are_worded_at_compile_time/1]).
+-export([errors_are_worded_by_the_compiler/1]).
+-export([stream_of_many_elements_is_worded/1]).
+-export([stateful_in_layout_is_worded/1]).
+-export([error_advice_works/1]).
 
 all() ->
-    [{group, terminal}].
+    [{group, terminal}, {group, errors}].
 
 groups() ->
     [
@@ -42,7 +50,17 @@ groups() ->
             terminal_known_tags_accepted,
             terminal_event_command_rejected,
             terminal_dynamic_attr_rejected,
-            terminal_each_renders
+            terminal_each_renders,
+            terminal_builder_of_other_target_rejected,
+            terminal_builder_rejected_outside_terminal
+        ]},
+        %% The reasons the core leaves to the target to word, raised for real.
+        {errors, [parallel], [
+            errors_are_worded_at_compile_time,
+            errors_are_worded_by_the_compiler,
+            stream_of_many_elements_is_worded,
+            stateful_in_layout_is_worded,
+            error_advice_works
         ]}
     ].
 
@@ -245,7 +263,7 @@ terminal_event_command_rejected(Config) when is_list(Config) ->
         "-export([render/1]). "
         "render(Bindings) -> "
         "    arizona_template:target(arizona_terminal, "
-        "        {text, [{az_click, arizona_js:push_event(<<\"go\">>)}], "
+        "        {text, [{az_click, arizona_terminal_effect:bell()}], "
         "               [arizona_template:get(x, Bindings)]}"
         "    ). ",
         fun
@@ -288,30 +306,250 @@ terminal_each_renders(Config) when is_list(Config) ->
     ?assertNotEqual(nomatch, binary:match(Bin, ~"a\e[0m\n")),
     ?assertNotEqual(nomatch, binary:match(Bin, ~"b\e[0m\n")).
 
-compile_module(Source) ->
+%% A command of another target's builder is named before the attribute holding it: no
+%% terminal driver runs a browser's command, wherever it is written.
+terminal_builder_of_other_target_rejected(Config) when is_list(Config) ->
+    ?assertEqual(
+        {arizona_parse_transform, {target, {builder_target, arizona_js, html, terminal}}},
+        compile_error(
+            "pt_term_js_cmd", terminal("{text, [{az_click, arizona_js:reload()}], [~\"x\"]}")
+        )
+    ).
+
+%% The reverse: a browser runs no terminal command.
+terminal_builder_rejected_outside_terminal(Config) when is_list(Config) ->
+    ?assertEqual(
+        {arizona_parse_transform,
+            {target, {builder_target, arizona_terminal_effect, terminal, html}}},
+        compile_error(
+            "pt_term_bell_html",
+            "arizona_template:target(arizona_html, "
+            "{button, [{az_click, arizona_terminal_effect:bell()}], [~\"x\"]})"
+        )
+    ).
+
+%% Each is reported under this backend, whose words name the terminal's own elements.
+errors_are_worded_at_compile_time(Config) when is_list(Config) ->
+    Each = fun(Callback) ->
+        "{col, [], [arizona_template:each(" ++ Callback ++
+            ", arizona_template:get(xs, Bindings))]}"
+    end,
+    Cases = [
+        {computed_element_tag, "{col, [], [{arizona_template:get(tag, Bindings), [], []}]}",
+            ~"{line, [bold]"},
+        {element_in_comprehension,
+            "{col, [], [[{line, [], [X]} || X <- arizona_template:get(xs, Bindings)]]}",
+            ~"{line, [], [X]}"},
+        {each_body_not_element, Each("fun(X) -> X end"), ~"as a line"},
+        {each_stream_body_not_element, Each("fun(X, _K) -> X end"), ~"{line, [], [Item]}"},
+        {each_stream_body_control_flow,
+            Each("fun(X, _K) -> case X of a -> {line, [], []}; _ -> {text, [], []} end end"),
+            ~"{col, [], [case Item"},
+        {each_named_fun_multi_clause, Each("fun row/1"), ~"{line, [], [case X"},
+        {each_named_fun_undefined, Each("fun missing/1"), ~"{line, [], [X]}"},
+        {each_remote_fun_ref, Each("fun other_mod:row/1"), ~"{line, [], [X]}"},
+        {improper_template_list, "{col, [], [~\"a\" | arizona_template:get(xs, Bindings)]}",
+            ~"{line, [], [~\"first\"]}"},
+        {local_unsupported, "{line, [], [arizona_template:local(k, ~\"x\")]}",
+            ~"terminal keeps none"},
+        {local_orphaned, "[{line, [], []}, arizona_template:local(k, ~\"x\")]",
+            ~"terminal keeps none"},
+        {nodiff_value, "{line, [{az_nodiff, true}], []}", ~"first frame"},
+        {nested_nodiff, "{col, [], [{line, [az_nodiff], []}]}", ~"first frame"},
+        {effect_in_content, "{line, [], [arizona_terminal_effect:bell()]}", ~"terminal driver"},
+        {effect_in_content, "{line, [], [arizona_effect:push_event(~\"x\")]}", ~"terminal driver"}
+    ],
+    ok = lists:foreach(
+        fun({Reason, Body, Words}) ->
+            {Formatter, Raised} = compile_error("pt_term_worded", terminal(Body)),
+            ?assertEqual({arizona_terminal, Reason}, {Formatter, Raised}),
+            assert_worded(Formatter:format_error(Raised), Words)
+        end,
+        Cases
+    ).
+
+%% The same through the compiler and the package's header, as an app meets it.
+errors_are_worded_by_the_compiler(Config) when is_list(Config) ->
+    File = filename:join(?config(priv_dir, Config), "pt_term_file.erl"),
+    ok = file:write_file(
+        File,
+        ~"""
+    -module(pt_term_file).
+    -include_lib("arizona/include/arizona_stateless.hrl").
+    -include("arizona_terminal.hrl").
+    -export([render/1]).
+    render(Bindings) ->
+        ?terminal(
+            {line, [], [?local(k, ?get(x))]}
+        ).
+    """
+    ),
+    Include = filename:join(code:lib_dir(arizona_terminal), "include"),
+    {error, [{File, [{Location, Formatter, Reason}]}], []} =
+        compile:file(File, [return_errors, binary, {i, Include}]),
+    ?assertEqual(7, erl_anno:line(Location)),
+    ?assertEqual({arizona_terminal, local_unsupported}, {Formatter, Reason}),
+    assert_worded(Formatter:format_error(Reason), ~"terminal keeps none").
+
+%% Raised as the frame renders: only then is the source known to be a stream.
+stream_of_many_elements_is_worded(Config) when is_list(Config) ->
+    Mod = compile_module(
+        source(
+            "pt_term_many",
+            terminal(
+                "{col, [], [arizona_template:each("
+                "fun(X, _K) -> [{line, [], [X]}, {line, [], [X]}] end, "
+                "arizona_template:get(xs, Bindings))]}"
+            )
+        )
+    ),
+    Stream = arizona_stream:new(fun(X) -> X end, [~"a"]),
+    {Reason, Message} = raised(fun() -> render_text(Mod, #{xs => Stream}) end),
+    ?assertMatch({arizona_loc, {pt_term_many, _}, stream_each_multi_root}, Reason),
+    assert_worded(Message, ~"one element per item"),
+    %% A map, which has no keyed op, takes the same callback, its key first.
+    ?assertEqual(~"k\e[0m\nk\e[0m\n\e[0m", render_text(Mod, #{xs => #{k => ~"a"}})).
+
+%% A `?terminal` view served over HTTP or written to a file may have layouts.
+stateful_in_layout_is_worded(Config) when is_list(Config) ->
+    Layout = compile_module(
+        source(
+            "pt_term_layout",
+            terminal(
+                "{col, [], [arizona_template:stateful(arizona_term_farewell, #{}), "
+                "az:inner_content(Bindings)]}"
+            )
+        )
+    ),
+    {Reason, Message} = raised(fun() ->
+        arizona_render:render_view_to_iolist(arizona_term_farewell, #{
+            layouts => [{Layout, render}]
+        })
+    end),
+    {arizona_loc, {Layout, _}, Inner} = Reason,
+    ?assertEqual({stateful_in_layout, Layout, render, arizona_term_farewell}, Inner),
+    assert_worded(Message, ~"never repaint"),
+    ?assert(contains(Message, ~"pt_term_layout:render/1")),
+    ?assert(contains(Message, ~"arizona_term_farewell")).
+
+%% What the messages tell the author to write does compile and print.
+error_advice_works(Config) when is_list(Config) ->
+    Rows = fun(Callback) ->
+        "arizona_template:each(" ++ Callback ++ ", arizona_template:get(xs, Bindings))"
+    end,
+    Stream = arizona_stream:new(fun(X) -> X end, [a, ~"b"]),
+    Cases = [
+        {
+            "case arizona_template:get(x, Bindings) of "
+            "a -> {line, [bold], [~\"A\"]}; _ -> {line, [], [~\"b\"]} end",
+            #{x => a},
+            ~"\e[1mA\e[0m\n"
+        },
+        {
+            Rows(
+                "fun(X, _K) -> {col, [], [case X of a -> {line, [bold], [~\"A\"]}; "
+                "_ -> {line, [], [X]} end]} end"
+            ),
+            #{xs => Stream},
+            ~"\e[1mA\e[0m\n\e[0mb\e[0m\n\e[0m"
+        },
+        {
+            Rows("fun(X, _K) -> {col, [], [{line, [], [X]}, {line, [], [~\"--\"]}]} end"),
+            #{xs => Stream},
+            ~"a\e[0m\n--\e[0m\n\e[0mb\e[0m\n--\e[0m\n\e[0m"
+        },
+        {
+            Rows("fun(Key, Value) -> {line, [], [Key, ~\": \", Value]} end"),
+            #{xs => #{k => ~"v"}},
+            ~"k: v\e[0m\n"
+        },
+        {
+            "{line, [], [~\"first\"]}, " ++ Rows("fun(X) -> {line, [], [X]} end"),
+            #{xs => [~"b"]},
+            ~"first\e[0m\nb\e[0m\n"
+        }
+    ],
+    ok = lists:foreach(
+        fun({Children, Bindings, Expected}) ->
+            Mod = compile_module(
+                source("pt_term_advice", terminal("{col, [], [" ++ Children ++ "]}"))
+            ),
+            ?assertEqual(<<Expected/binary, "\e[0m">>, render_text(Mod, Bindings))
+        end,
+        Cases
+    ),
+    Nodiff = compile_module(
+        source(
+            "pt_term_nodiff", terminal("{line, [az_nodiff], [arizona_template:get(x, Bindings)]}")
+        )
+    ),
+    ?assertEqual(~"x\e[0m\n", render_text(Nodiff, #{x => ~"x"})).
+
+%% --------------------------------------------------------------------
+%% Helpers
+%% --------------------------------------------------------------------
+
+terminal(Body) ->
+    "arizona_template:target(arizona_terminal, " ++ Body ++ ")".
+
+source(Mod, Body) ->
+    "-module(" ++ Mod ++ "). -export([render/1]). render(Bindings) -> _ = Bindings, " ++ Body ++
+        ". ".
+
+%% Holds `Words`, and nothing of another target's vocabulary.
+assert_worded(Message, Words) ->
+    Bin = unicode:characters_to_binary(Message),
+    ?assert(contains(Bin, Words), Bin),
+    [
+        ?assertNot(contains(Bin, Foreign), Bin)
+     || Foreign <- [~"az_key", ~"az_click", ~"az-", ~"{li,", ~"on_tap", ~"HTML", ~"browser"],
+        %% The one directive a terminal template shares with the others.
+        Foreign =/= ~"az-" orelse not contains(Bin, ~"az-nodiff")
+    ],
+    ok.
+
+contains(Bin, Sub) ->
+    binary:match(Bin, Sub) =/= nomatch.
+
+render_text(Mod, Bindings) ->
+    iolist_to_binary(arizona_render:render_to_iolist(Mod:render(Bindings))).
+
+%% What `Fun` raises, with the message a shell prints for it.
+raised(Fun) ->
+    try Fun() of
+        Result -> ct:fail({expected_error, Result})
+    catch
+        error:Reason:Stacktrace ->
+            Message = erl_error:format_exception(error, Reason, Stacktrace),
+            {Reason, unicode:characters_to_binary(Message)}
+    end.
+
+%% The module the compiler asks to word the error, and the reason it hands it. The second
+%% form is a callback some cases name.
+compile_error(Mod, Body) ->
+    Source = source(Mod, Body) ++ "row(a) -> {line, [], []}; row(X) -> {line, [], [X]}. ",
+    {error, [{_File, [{_Line, Formatter, Reason}]}], []} =
+        arizona_parse_transform:parse_transform(parse_forms(Source), []),
+    {Formatter, Reason}.
+
+parse_forms(Source) ->
     {ok, Tokens, _} = erl_scan:string(Source),
-    ParsedForms = [
+    [
         begin
             {ok, F} = erl_parse:parse_form(Toks),
             F
         end
      || Toks <- split_forms(Tokens)
-    ],
-    TransformedForms = arizona_parse_transform:parse_transform(ParsedForms, []),
+    ].
+
+compile_module(Source) ->
+    TransformedForms = arizona_parse_transform:parse_transform(parse_forms(Source), []),
     {ok, Mod, Bin} = compile:forms(TransformedForms, [return_errors]),
     {module, Mod} = code:load_binary(Mod, "", Bin),
     Mod.
 
 assert_parse_error(Source, MatchFun) ->
-    {ok, Tokens, _} = erl_scan:string(Source),
-    ParsedForms = [
-        begin
-            {ok, F} = erl_parse:parse_form(Toks),
-            F
-        end
-     || Toks <- split_forms(Tokens)
-    ],
-    case arizona_parse_transform:parse_transform(ParsedForms, []) of
+    case arizona_parse_transform:parse_transform(parse_forms(Source), []) of
         {error, [{_File, [{_Line, arizona_parse_transform, Reason}]}], []} ->
             ?assert(MatchFun(Reason));
         _ ->

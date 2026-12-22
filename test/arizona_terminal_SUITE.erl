@@ -193,7 +193,7 @@ count_lines_counts_rows(Config) when is_list(Config) ->
     ?assertEqual(3, arizona_term_demo_driver:count_lines(~"a\nb\nc\n")),
     ?assertEqual(0, arizona_term_demo_driver:count_lines(~"no newline")).
 
-%% The terminal has no dynamic attributes (attr_dyn_name/1 rejects them at compile
+%% The terminal has no dynamic attributes (attr_dynamic_prefix/1 rejects them at compile
 %% time), so the render_attr/2 backend callback is unreachable at runtime and
 %% rejects like its sibling -- asserting the invariant rather than a real path.
 render_attr_rejected(Config) when is_list(Config) ->
