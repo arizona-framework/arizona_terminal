@@ -403,7 +403,8 @@ call_keys(Driver, Bytes, DState) ->
             false -> arizona_terminal_default_driver:keys(Bytes, DState)
         end,
     case Keys of
-        {Commands, _} when is_list(Commands) -> Keys
+        {[], _} -> Keys;
+        {[_ | _], _} -> Keys
     end.
 
 call_paint(Driver, Frame, Effects, DState) ->
