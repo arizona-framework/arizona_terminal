@@ -64,6 +64,7 @@ production passes real keys and real auth.
 -record(state, {
     handler :: module(),
     driver :: module(),
+    send_timeout :: timeout(),
     conn :: ssh:connection_ref() | undefined,
     channel :: ssh:channel_id() | undefined,
     rows :: pos_integer(),
@@ -115,14 +116,20 @@ start(#{port := Port} = Opts) ->
 Builds the `m:ssh` daemon options for `start/1`: the framework's `ssh_cli` (this
 module as the shell) and `system_dir`, the caller's `daemon_opts` (typically
 authentication), and defaults for what these leave out: a bounded `max_sessions` (so a
-client cannot mount unlimited live views), and a `send_timeout` with `send_timeout_close`
-(so one that stops reading its socket is disconnected).
+client cannot mount unlimited live views), and a `send_timeout` of 5 seconds with
+`send_timeout_close`.
+
+`send_timeout` is how long a client may take to accept a frame. One that takes longer has
+its channel closed, or its whole connection when it is the socket that is blocked. Raise it
+for views that paint faster than a slow client's link carries.
 """.
 -spec daemon_opts(opts()) -> [term()].
 daemon_opts(#{handler := Handler, driver := Driver, system_dir := SystemDir} = Opts) ->
     CallerOpts = maps:get(daemon_opts, Opts, []),
+    SendTimeout = proplists:get_value(send_timeout, CallerOpts, ?SEND_TIMEOUT),
+    ShellOpts = #{handler => Handler, driver => Driver, send_timeout => SendTimeout},
     [
-        {ssh_cli, {?MODULE, [#{handler => Handler, driver => Driver}]}},
+        {ssh_cli, {?MODULE, [ShellOpts]}},
         {system_dir, SystemDir}
         | default_opts(CallerOpts) ++ CallerOpts
     ].
@@ -141,9 +148,16 @@ default_opts(CallerOpts) ->
 %% ssh_server_channel Callbacks
 %% --------------------------------------------------------------------
 
--spec init([#{handler := module(), driver := module()}]) -> {ok, state()}.
-init([#{handler := Handler, driver := Driver}]) ->
-    {ok, #state{handler = Handler, driver = Driver, rows = ?DEFAULT_ROWS, cols = ?DEFAULT_COLS}}.
+-spec init([#{handler := module(), driver := module(), send_timeout := timeout()}]) ->
+    {ok, state()}.
+init([#{handler := Handler, driver := Driver, send_timeout := SendTimeout}]) ->
+    {ok, #state{
+        handler = Handler,
+        driver = Driver,
+        send_timeout = SendTimeout,
+        rows = ?DEFAULT_ROWS,
+        cols = ?DEFAULT_COLS
+    }}.
 
 -doc """
 Handles non-SSH messages: the one-shot `ssh_channel_up` (records the connection
@@ -275,8 +289,9 @@ apply_session_result({cont, Session}, _ChannelId, State) ->
 
 %% Mount the live view with the channel as its transport. The output function
 %% writes frames to the SSH channel; the driver owns cursor/screen setup+teardown.
-start_session(Conn, ChannelId, #state{handler = Handler, driver = Driver} = State) ->
-    Out = fun(Iodata) -> send(Conn, ChannelId, Iodata) end,
+start_session(Conn, ChannelId, State) ->
+    #state{handler = Handler, driver = Driver, send_timeout = Timeout} = State,
+    Out = fun(Iodata) -> send(Conn, ChannelId, Iodata, Timeout) end,
     arizona_terminal_session:start(Handler, mount_bindings(State), Driver, [], Out).
 
 mount_bindings(#state{rows = Rows, cols = Cols}) ->
@@ -286,13 +301,13 @@ mount_bindings(#state{rows = Rows, cols = Cols}) ->
 %% write runs in a process of its own because `ssh_connection:send/5` does not apply its
 %% timeout to data held back by the client's window. Type 0 is normal channel data. A send
 %% error (a closing channel) is swallowed -- the matching `closed` event stops the session.
-send(Conn, ChannelId, Iodata) ->
+send(Conn, ChannelId, Iodata, Timeout) ->
     {Writer, Mon} = spawn_monitor(fun() ->
         ssh_connection:send(Conn, ChannelId, 0, Iodata, infinity)
     end),
     receive
         {'DOWN', Mon, process, Writer, _Reason} -> ok
-    after ?SEND_TIMEOUT ->
+    after Timeout ->
         true = exit(Writer, kill),
         exit({shutdown, client_stalled})
     end.

@@ -187,9 +187,11 @@ stalled_clients_end_their_channels(Config) when is_list(Config) ->
     %% A client that stops reading blocks its channel's writes. The channel gives up on it,
     %% and its view is stopped with it, rather than waiting for as long as the client stays
     %% connected. Three ways to stall, waited on together.
-    {Daemon, Port} = start_farewell_daemon(Config),
+    SendTimeout = 6000,
+    {Daemon, Port} = start_farewell_daemon(Config, [{send_timeout, SendTimeout}]),
     %% Nothing extends these clients' flow-control windows: one fills after some frames,
     %% the other on the first paint, before the channel has a session.
+    Start = erlang:monotonic_time(millisecond),
     {Conn1, View1} = connect_window(Port, 60, []),
     _ = recv_until(Conn1, ~"count 0", 3000),
     {Conn2, View2} = connect_window(Port, 5, [View1]),
@@ -205,18 +207,16 @@ stalled_clients_end_their_channels(Config) when is_list(Config) ->
     lists:foreach(
         fun(_N) -> View3 ! {arizona_view, ~"farewell", {log, Line}} end, lists:seq(1, 40)
     ),
-    [{Channel1, _, _} | _] = Stalled,
-    Writer = await_writer(Channel1),
-    WriterMon = monitor(process, Writer),
     lists:foreach(
         fun({Channel, ChannelMon, {View, ViewMon}}) ->
             _ = await_down(Channel, ChannelMon),
+            %% The daemon's own limit, longer than the default, is the one that applies.
+            ?assert(erlang:monotonic_time(millisecond) - Start >= SendTimeout),
             %% Stopped, so its unmount/1 ran, rather than killed by its link.
             ?assertEqual(normal, await_down(View, ViewMon))
         end,
         Stalled
     ),
-    _ = await_down(Writer, WriterMon),
     ok = sys:resume(Conn3),
     ok = lists:foreach(fun ssh:close/1, [Conn1, Conn2, Conn3]),
     ok = ssh:stop_daemon(Daemon).
@@ -334,12 +334,6 @@ monitor_channel(View) ->
     {links, [Channel]} = process_info(View, links),
     {Channel, monitor(process, Channel), {View, monitor(process, View)}}.
 
-%% The process doing a channel's blocked write.
-await_writer(Channel) ->
-    ok = wait_until(fun() -> process_info(Channel, monitors) =/= {monitors, []} end),
-    {monitors, [{process, Writer}]} = process_info(Channel, monitors),
-    Writer.
-
 await_down(Pid, Mon) ->
     receive
         {'DOWN', Mon, process, Pid, Reason} -> Reason
@@ -393,6 +387,9 @@ write_host_key(Dir) ->
 %% Connect as the OTP ssh client, allocate an 80x24 pty, and request a shell --
 %% the same sequence `ssh -t` performs.
 start_farewell_daemon(Config) ->
+    start_farewell_daemon(Config, []).
+
+start_farewell_daemon(Config, DaemonOpts) ->
     {ok, Daemon} = arizona_terminal_ssh:start(#{
         port => 0,
         handler => arizona_term_farewell,
@@ -401,6 +398,7 @@ start_farewell_daemon(Config) ->
         daemon_opts => [
             {auth_methods, "password"},
             {user_passwords, [{?USER, ?PASSWORD}]}
+            | DaemonOpts
         ]
     }),
     {ok, Info} = ssh:daemon_info(Daemon),
