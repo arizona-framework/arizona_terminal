@@ -85,8 +85,8 @@ stops on the very first frame gets `quit` instead of a session, having already
 emitted its teardown. Since the caller never receives a session it could stop,
 `start/5` also stops the live process itself on that path.
 
-Raises when the view's `mount/1` does, or when the view ends before it returned. Nothing
-has been written to the terminal then.
+Raises when the view's `mount/1` does, when the view ends before it returned, or when the
+driver or `Out` does. The live process is stopped then too.
 """.
 -spec start(Handler, Bindings, Driver, DriverArg, Out) -> {ok, session()} | quit when
     Handler :: module(),
@@ -100,31 +100,24 @@ start(Handler, Bindings, Driver, DriverArg, Out) ->
     %% Joined before the mount, so a reload landing during it still remounts.
     Reloader = arizona_reloader:enabled(),
     ok = join_reloader(Reloader),
-    {Pid, ViewId} = mount(Handler, Bindings),
-    DState0 = call_init(Driver, DriverArg),
-    {Setup, DState1} = call_setup(Driver, DState0),
-    Frame = render_frame(Pid, <<>>),
-    {Paint, Next, DState2} = call_paint(Driver, Frame, [], DState1),
-    ok = Out([Setup, Paint]),
-    Session = #session{
-        pid = Pid,
-        view_id = ViewId,
-        handler = Handler,
-        bindings = Bindings,
-        reloader = Reloader,
-        driver = Driver,
-        dstate = DState2,
-        frame = Frame,
-        out = Out
-    },
-    case Next of
-        continue ->
-            {ok, Session};
-        stop ->
-            ok = do_teardown(Session),
-            ok = stop(Session),
-            quit
-    end.
+    on_raise(
+        fun() ->
+            {Pid, ViewId} = mount(Handler, Bindings),
+            Session = #session{
+                pid = Pid,
+                view_id = ViewId,
+                handler = Handler,
+                bindings = Bindings,
+                reloader = Reloader,
+                driver = Driver,
+                dstate = undefined,
+                frame = <<>>,
+                out = Out
+            },
+            on_raise(fun() -> first_paint(Session, DriverArg) end, fun() -> stop_view(Pid) end)
+        end,
+        fun() -> leave_reloader(Reloader) end
+    ).
 
 -doc """
 Handles a raw key read (a character list from a local TTY, or a byte binary from a
@@ -181,15 +174,19 @@ handle_reload(#session{reloader = false} = Session, _Bindings) ->
     {cont, Session};
 handle_reload(#session{pid = OldPid, handler = Handler} = Session, Bindings) ->
     ok = stop_view(OldPid),
-    {Pid, ViewId} =
-        try
-            mount(Handler, Bindings)
-        catch
-            Class:Reason:Stacktrace ->
-                ok = do_teardown(Session),
-                erlang:raise(Class, Reason, Stacktrace)
-        end,
-    repaint(Session#session{pid = Pid, view_id = ViewId, bindings = Bindings}, []).
+    {Pid, ViewId} = on_raise(
+        fun() -> mount(Handler, Bindings) end, fun() -> do_teardown(Session) end
+    ),
+    Session1 = Session#session{pid = Pid, view_id = ViewId, bindings = Bindings},
+    %% Unless this returns a session, the owner is left holding the old one, which cannot
+    %% stop the fresh view.
+    case on_raise(fun() -> repaint(Session1, []) end, fun() -> stop_view(Pid) end) of
+        {cont, _Session2} = Cont ->
+            Cont;
+        quit ->
+            ok = stop_view(Pid),
+            quit
+    end.
 
 -doc """
 Notifies the view of a terminal resize. Sends `{term_resize, Rows, Cols}` to the
@@ -238,11 +235,33 @@ pid(#session{pid = Pid}) ->
 
 mount(Handler, Bindings) ->
     {ok, Pid} = arizona_live:start_link(Handler, Bindings, self(), []),
-    try arizona_live:mount(Pid) of
-        {ok, ViewId, _} -> {Pid, ViewId}
+    {ok, ViewId, _} = on_raise(fun() -> arizona_live:mount(Pid) end, fun() -> stop_view(Pid) end),
+    {Pid, ViewId}.
+
+first_paint(Session, DriverArg) ->
+    #session{pid = Pid, driver = Driver, out = Out} = Session,
+    DState0 = call_init(Driver, DriverArg),
+    {Setup, DState1} = call_setup(Driver, DState0),
+    Frame = render_frame(Pid, <<>>),
+    {Paint, Next, DState2} = call_paint(Driver, Frame, [], DState1),
+    ok = Out([Setup, Paint]),
+    Session1 = Session#session{dstate = DState2, frame = Frame},
+    case Next of
+        continue ->
+            {ok, Session1};
+        stop ->
+            ok = do_teardown(Session1),
+            ok = stop(Session1),
+            quit
+    end.
+
+%% The result of `Fun`, or what it raised once `Cleanup` has run.
+on_raise(Fun, Cleanup) ->
+    try
+        Fun()
     catch
         Class:Reason:Stacktrace ->
-            ok = stop_view(Pid),
+            ok = Cleanup(),
             erlang:raise(Class, Reason, Stacktrace)
     end.
 

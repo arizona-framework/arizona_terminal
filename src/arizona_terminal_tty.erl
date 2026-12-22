@@ -41,7 +41,10 @@ arizona_terminal_tty:start(my_terminal_view, #{}, my_terminal_driver).
 Mounts `Handler` as a `?terminal` live view driven by `Driver`
 (an `arizona_terminal_driver`) and runs the local terminal event loop until the
 user quits, the input ends or the view ends by itself. A view that crashed is only
-logged: `start/3` returns `ok` for it too.
+logged: `start/3` returns `ok` for it too. A `mount/1` that raises does so here.
+
+The session runs in the calling process and reads its whole mailbox until it ends: it drops
+messages it does not know, and an abnormal `'EXIT'` of any linked process ends it.
 """.
 -spec start(module(), arizona_template:bindings(), module()) -> ok.
 start(Handler, Bindings, Driver) ->
@@ -153,7 +156,8 @@ loop(Session, Reader) ->
         {arizona_reloader, reload} ->
             case arizona_terminal_session:handle_reload(Session) of
                 quit -> ok;
-                {cont, Session1} -> loop(Session1, Reader)
+                %% A new view to reap: the caller's cleanup only has the one it was given.
+                {cont, Session1} -> serve(Session1, Reader)
             end;
         {'EXIT', From, Reason} ->
             case ends_session(From, Reason, Session, Reader) of

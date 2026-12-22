@@ -21,6 +21,11 @@
 -export([serve_ignores_normal_exit_of_other_process/1]).
 -export([serve_restores_terminal_on_eof/1]).
 -export([failed_reload_mount_restores_terminal/1]).
+-export([serve_ends_on_normal_exit_of_view/1]).
+-export([serve_ends_on_exit_of_reader/1]).
+-export([failed_start_leaves_nothing/1]).
+-export([failed_output_stops_view/1]).
+-export([quit_on_reload_stops_view/1]).
 -export([serve_forwards_wide_codepoint_list/1]).
 -export([serve_remounts_on_reload/1]).
 -export([serve_ignores_reload_without_reloader/1]).
@@ -55,6 +60,11 @@ all() ->
         serve_ignores_normal_exit_of_other_process,
         serve_restores_terminal_on_eof,
         failed_reload_mount_restores_terminal,
+        serve_ends_on_normal_exit_of_view,
+        serve_ends_on_exit_of_reader,
+        failed_start_leaves_nothing,
+        failed_output_stops_view,
+        quit_on_reload_stops_view,
         serve_forwards_wide_codepoint_list,
         serve_remounts_on_reload,
         serve_ignores_reload_without_reloader
@@ -329,6 +339,83 @@ failed_reload_mount_restores_terminal(Config) when is_list(Config) ->
         end)
     end).
 
+%% A view stopped with a `normal` reason has ended all the same. The key and the eof behind
+%% its 'EXIT' are not reached: they would paint once more.
+serve_ends_on_normal_exit_of_view(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, view := ViewPid, reader := Reader} = Fixture) ->
+        _Initial = next_out(),
+        ok = arizona_live:stop(ViewPid),
+        ok = await_down(Fixture),
+        self() ! {term_input, ~"j"},
+        self() ! {term_input, eof},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        ?assertEqual([iolist_to_binary(io_ansi:cursor_show())], collect_frames())
+    end).
+
+%% With no reader there is no input left to serve, whatever its reason was.
+serve_ends_on_exit_of_reader(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, reader := Reader}) ->
+        _Initial = next_out(),
+        self() ! {'EXIT', Reader, normal},
+        self() ! {term_input, ~"j"},
+        self() ! {term_input, eof},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        ?assertEqual([iolist_to_binary(io_ansi:cursor_show())], collect_frames())
+    end).
+
+%% A start that raises hands out no session to stop, so it cleans up after itself.
+failed_start_leaves_nothing(Config) when is_list(Config) ->
+    with_reloader(fun() ->
+        Prev = process_flag(trap_exit, true),
+        ?assertExit(
+            {{{badmatch, false}, _Stack}, _Call},
+            start_farewell(#{mount_gate => counters:new(1, [])}, fun(_Io) -> ok end)
+        ),
+        true = process_flag(trap_exit, Prev),
+        ?assertEqual([], [Exit || {'EXIT', _From, _Reason} = Exit <- mailbox()]),
+        ?assertNot(lists:member(self(), arizona_pubsub:subscribers(arizona_reloader))),
+        ?assertEqual([], live_views(arizona_term_farewell))
+    end).
+
+%% The output function may end the session, as SSH's does for a stalled client. The view it
+%% was painting for is stopped, not left running or killed without its unmount/1, also when
+%% no session holds it yet.
+failed_output_stops_view(Config) when is_list(Config) ->
+    with_reloader(fun() ->
+        Self = self(),
+        Fail = fun(_Io) ->
+            [ViewPid] = live_views(arizona_term_farewell),
+            Self ! {painting, monitor(process, ViewPid)},
+            exit(output_failed)
+        end,
+        ?assertExit(output_failed, start_farewell(#{}, Fail)),
+        ?assertEqual(normal, painted_view_reason()),
+        ?assertNot(lists:member(self(), arizona_pubsub:subscribers(arizona_reloader))),
+        Paints = counters:new(1, []),
+        {ok, Session} = start_farewell(#{}, fun(Io) ->
+            ok = counters:add(Paints, 1, 1),
+            case counters:get(Paints, 1) of
+                1 -> ok;
+                _Later -> Fail(Io)
+            end
+        end),
+        ?assertExit(output_failed, arizona_terminal_session:handle_reload(Session)),
+        ?assertEqual(normal, painted_view_reason()),
+        ok = arizona_terminal_session:stop(Session)
+    end).
+
+%% The caller holds only the session it had before the reload, so a driver that stops on
+%% the reload's paint leaves it no way to stop the fresh view.
+quit_on_reload_stops_view(Config) when is_list(Config) ->
+    with_reloader(fun() ->
+        {ok, Session} = arizona_terminal_session:start(
+            arizona_term_farewell, #{}, arizona_term_stop_driver, 1, fun(_Io) -> ok end
+        ),
+        ?assertEqual(quit, arizona_terminal_session:handle_reload(Session)),
+        ?assertEqual([], live_views(arizona_term_farewell)),
+        ok = arizona_terminal_session:stop(Session)
+    end).
+
 %% --------------------------------------------------------------------
 %% Read shape -- the reader forwards a codepoint list, not a byte binary.
 %% --------------------------------------------------------------------
@@ -374,7 +461,9 @@ serve_remounts_on_reload(Config) when is_list(Config) ->
         ?assert(contains(Remounted, ~"> New Game")),
         ?assert(contains(MovedAgain, ~"> Options")),
         ?assert(down_within(VMon, ViewPid)),
-        ?assertNot(lists:member(self(), arizona_pubsub:subscribers(arizona_reloader)))
+        ?assertNot(lists:member(self(), arizona_pubsub:subscribers(arizona_reloader))),
+        %% The view the reload mounted is reaped too, not only the one serve/2 was given.
+        ?assertEqual([], live_views(arizona_term_demo))
     end).
 
 %% Without the dev reloader (production) the session never joins the topic, and a
@@ -418,6 +507,26 @@ with_farewell(Bindings, Fun) ->
         Fun(capture_fixture(arizona_term_farewell, Bindings))
     after
         process_flag(trap_exit, Prev)
+    end.
+
+start_farewell(Bindings, Out) ->
+    arizona_terminal_session:start(
+        arizona_term_farewell, Bindings, arizona_term_demo_driver, [], Out
+    ).
+
+%% The live processes running `Handler`, found by the label they give themselves.
+live_views(Handler) ->
+    [P || P <- processes(), proc_lib:get_label(P) =:= {arizona_live, Handler}].
+
+%% Why the view a failing output was painting for ended.
+painted_view_reason() ->
+    receive
+        {painting, Mon} ->
+            receive
+                {'DOWN', Mon, process, _ViewPid, Reason} -> Reason
+            after 2000 -> still_running
+            end
+    after 0 -> not_painted
     end.
 
 mailbox() ->

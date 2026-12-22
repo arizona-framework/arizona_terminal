@@ -1,6 +1,7 @@
 -module(arizona_term_stop_driver).
 -moduledoc """
-A terminal driver that stops on its very first paint.
+A terminal driver that stops on its very first paint, or after as many more as its
+argument says.
 
 Exercises the initial paint's `continue`/`stop` verdict: `arizona_terminal_session`
 must honor a `stop` from the first `paint/3` (emit the teardown, stop the live
@@ -13,13 +14,15 @@ callback falls back to `m:arizona_terminal_default_driver`.
 -export([paint/3]).
 -export([teardown/1]).
 
--spec init(term()) -> map().
-init(_Arg) ->
-    #{}.
+-spec init([] | non_neg_integer()) -> non_neg_integer().
+init([]) -> 0;
+init(Paints) -> Paints.
 
 -spec paint(binary(), [arizona_effect:cmd()], State) -> {iodata(), stop, State}.
-paint(Frame, _Effects, State) ->
-    {Frame, stop, State}.
+paint(Frame, _Effects, 0) ->
+    {Frame, stop, 0};
+paint(Frame, _Effects, Paints) ->
+    {Frame, continue, Paints - 1}.
 
 -doc "A recognizable marker so a test can prove the teardown was emitted.".
 -spec teardown(term()) -> iodata().
