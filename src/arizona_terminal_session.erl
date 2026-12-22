@@ -12,10 +12,10 @@ dispatches to the given driver if it exports it, otherwise to
 changes.
 
 It is parameterized by a driver module and an output function `t:out/0`
-(`fun((iodata()) -> ok)`). The owning process becomes the live view's transport: it
-must forward each `{arizona_push, _, _, Effects, _}` it receives to `handle_push/2`, key
-reads to `handle_key/2`, terminal resizes to `resize/3`, and `{arizona_reloader, reload}`
-to `handle_reload/1,2`.
+(`fun((iodata()) -> ok)`), which exits when it can write no more. The owning process
+becomes the live view's transport: it must forward each `{arizona_push, _, _, Effects, _}`
+it receives to `handle_push/2`, key reads to `handle_key/2`, terminal resizes to `resize/3`,
+and `{arizona_reloader, reload}` to `handle_reload/1,2`.
 
 The owning process must also:
 
@@ -27,7 +27,7 @@ The owning process must also:
 - handle these messages in arrival order: taking the `'EXIT'` first loses the last effects.
 - call `stop/1` after a `quit` from `handle_key/2`, `handle_push/2` or `handle_reload/1,2`,
   or once one of them raised. The teardown is emitted by then, unless it was the output
-  function that raised: nothing more can be written.
+  function that exited.
 
 In dev mode (`arizona_reloader:enabled/0`) the owning process joins the reloader topic,
 and `handle_reload/1,2` remounts the view on fresh code in place: a fun held in the view's
@@ -129,7 +129,7 @@ repainted. A read that maps to nothing returns `{cont, Session}` without repaint
 -spec handle_key(session(), string() | binary()) -> {cont, session()} | quit.
 handle_key(#session{driver = Driver, dstate = DState} = Session, Input) ->
     {Commands, DState1} = on_raise(
-        fun() -> call_keys(Driver, to_binary(Input), DState) end,
+        fun() -> {_, _} = call_keys(Driver, to_binary(Input), DState) end,
         fun() -> do_teardown(Session) end
     ),
     Session1 = Session#session{dstate = DState1},
@@ -260,13 +260,19 @@ first_paint(Session, DriverArg) ->
             quit
     end.
 
-%% The result of `Fun`, or what it raised once `Cleanup` has run.
+%% The result of `Fun`, or what it raised once `Cleanup` has run. What `Cleanup` raises is
+%% dropped: a broken driver often breaks its teardown too, and the first error explains both.
 on_raise(Fun, Cleanup) ->
     try
         Fun()
     catch
         Class:Reason:Stacktrace ->
-            ok = Cleanup(),
+            ok =
+                try
+                    Cleanup()
+                catch
+                    _:_ -> ok
+                end,
             erlang:raise(Class, Reason, Stacktrace)
     end.
 
@@ -355,11 +361,25 @@ call_view(Pid, Call, Gone) ->
 repaint(Session, Effects) ->
     #session{pid = Pid, driver = Driver, dstate = DState, frame = LastFrame, out = Out} = Session,
     Frame = render_frame(Pid, LastFrame),
+    Teardown = fun() -> do_teardown(Session) end,
     {Output, Next, DState1} = on_raise(
-        fun() -> call_paint(Driver, Frame, Effects, DState) end,
-        fun() -> do_teardown(Session) end
+        fun() ->
+            case call_paint(Driver, Frame, Effects, DState) of
+                {_, continue, _} = Paint -> Paint;
+                {_, stop, _} = Paint -> Paint
+            end
+        end,
+        Teardown
     ),
-    ok = Out(Output),
+    %% An error is about this output alone, such as a byte `io:put_chars/1` refuses. After an
+    %% exit nothing more can be written.
+    ok =
+        try
+            Out(Output)
+        catch
+            error:Reason:Stacktrace ->
+                on_raise(fun() -> erlang:raise(error, Reason, Stacktrace) end, Teardown)
+        end,
     Session1 = Session#session{dstate = DState1, frame = Frame},
     case Next of
         stop ->

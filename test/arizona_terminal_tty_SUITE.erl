@@ -27,6 +27,10 @@
 -export([failed_output_stops_view/1]).
 -export([quit_on_reload_stops_view/1]).
 -export([raising_driver_restores_terminal/1]).
+-export([raising_teardown_keeps_the_first_exception/1]).
+-export([bad_paint_restores_terminal/1]).
+-export([refused_output_restores_terminal/1]).
+-export([ended_output_is_not_written_again/1]).
 -export([failed_start_leaves_no_reload/1]).
 -export([serve_forwards_wide_codepoint_list/1]).
 -export([serve_remounts_on_reload/1]).
@@ -68,6 +72,10 @@ all() ->
         failed_output_stops_view,
         quit_on_reload_stops_view,
         raising_driver_restores_terminal,
+        raising_teardown_keeps_the_first_exception,
+        bad_paint_restores_terminal,
+        refused_output_restores_terminal,
+        ended_output_is_not_written_again,
         failed_start_leaves_no_reload,
         serve_forwards_wide_codepoint_list,
         serve_remounts_on_reload,
@@ -423,19 +431,69 @@ quit_on_reload_stops_view(Config) when is_list(Config) ->
 %% The output still works when the driver is what raised, so the terminal is restored
 %% before the exception reaches the caller.
 raising_driver_restores_terminal(Config) when is_list(Config) ->
-    Self = self(),
-    {ok, Session} = arizona_terminal_session:start(
-        arizona_term_farewell, #{}, arizona_term_raise_driver, [], fun(Io) ->
-            Self ! {out, iolist_to_binary(Io)},
-            ok
-        end
-    ),
-    _Initial = next_out(),
+    Session = start_raising([]),
     ?assertError(function_clause, arizona_terminal_session:handle_key(Session, ~"k")),
     ?assertEqual([~"raise-driver-teardown"], collect_frames()),
-    Effects = [arizona_term_demo_effects:quit()],
-    ?assertError(function_clause, arizona_terminal_session:handle_push(Session, Effects)),
+    ?assertError(function_clause, push_quit(Session)),
     ?assertEqual([~"raise-driver-teardown"], collect_frames()),
+    ok = arizona_terminal_session:stop(Session).
+
+%% What went wrong first is what explains the failure.
+raising_teardown_keeps_the_first_exception(Config) when is_list(Config) ->
+    Session = start_raising(bad_teardown),
+    Raised = fun(Fun) ->
+        try
+            Fun()
+        catch
+            error:function_clause:Stacktrace ->
+                [{arizona_term_raise_driver, Name, _Args, _Info} | _] = Stacktrace,
+                Name
+        end
+    end,
+    ?assertEqual(
+        keys, Raised(fun() -> arizona_terminal_session:handle_key(Session, ~"k") end)
+    ),
+    ?assertEqual(paint, Raised(fun() -> push_quit(Session) end)),
+    ok = arizona_terminal_session:stop(Session).
+
+bad_paint_restores_terminal(Config) when is_list(Config) ->
+    Session = start_raising(bad_paint),
+    ?assertError({case_clause, {_, carry_on, _}}, push_quit(Session)),
+    ?assertEqual([~"raise-driver-teardown"], collect_frames()),
+    ok = arizona_terminal_session:stop(Session).
+
+%% The output function refused this frame alone, as `io:put_chars/1` does a byte that is
+%% not UTF-8, so the teardown still goes through it.
+refused_output_restores_terminal(Config) when is_list(Config) ->
+    Self = self(),
+    {ok, Session} = start_farewell(#{}, fun(Io) ->
+        case unicode:characters_to_binary(Io) of
+            Bin when is_binary(Bin) ->
+                Self ! {out, Bin},
+                ok;
+            _NotUtf8 ->
+                error(badarg)
+        end
+    end),
+    _Initial = next_out(),
+    Effects = [arizona_term_demo_effects:log(<<"caf", 233:8>>)],
+    ?assertError(badarg, arizona_terminal_session:handle_push(Session, Effects)),
+    ?assertEqual([iolist_to_binary(io_ansi:cursor_show())], collect_frames()),
+    ok = arizona_terminal_session:stop(Session).
+
+%% One that exits can write no more: over SSH a second write would wait out the stalled
+%% client again.
+ended_output_is_not_written_again(Config) when is_list(Config) ->
+    Writes = counters:new(1, []),
+    {ok, Session} = start_farewell(#{}, fun(_Io) ->
+        ok = counters:add(Writes, 1, 1),
+        case counters:get(Writes, 1) of
+            1 -> ok;
+            _Later -> exit(client_stalled)
+        end
+    end),
+    ?assertExit(client_stalled, arizona_terminal_session:handle_push(Session, [])),
+    ?assertEqual(2, counters:get(Writes, 1)),
     ok = arizona_terminal_session:stop(Session).
 
 %% A reload can land until the start has left the topic, so those are dropped after that.
@@ -448,7 +506,12 @@ failed_start_leaves_no_reload(Config) when is_list(Config) ->
             _ = spawn_link(fun() -> reload_during_leave(Self) end),
             exit(output_failed)
         end,
-        ?assertExit(output_failed, start_farewell(#{}, Fail)),
+        try
+            ?assertExit(output_failed, start_farewell(#{}, Fail))
+        after
+            %% Whatever failed, the next cases need it running.
+            ok = sys:resume(arizona_pubsub)
+        end,
         ?assertNot(lists:member(Self, arizona_pubsub:subscribers(arizona_reloader))),
         ?assertEqual([], [Reload || {arizona_reloader, reload} = Reload <- mailbox()])
     end).
@@ -550,6 +613,20 @@ start_farewell(Bindings, Out) ->
     arizona_terminal_session:start(
         arizona_term_farewell, Bindings, arizona_term_demo_driver, [], Out
     ).
+
+start_raising(Mode) ->
+    Self = self(),
+    {ok, Session} = arizona_terminal_session:start(
+        arizona_term_farewell, #{}, arizona_term_raise_driver, Mode, fun(Io) ->
+            Self ! {out, iolist_to_binary(Io)},
+            ok
+        end
+    ),
+    _Initial = next_out(),
+    Session.
+
+push_quit(Session) ->
+    arizona_terminal_session:handle_push(Session, [arizona_term_demo_effects:quit()]).
 
 %% The live processes running `Handler`, found by the label they give themselves.
 live_views(Handler) ->
