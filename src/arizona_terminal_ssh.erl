@@ -218,7 +218,7 @@ handle_ssh_msg(
     {ssh_cm, Conn, {shell, ChannelId, WantReply}}, #state{session = undefined} = State
 ) ->
     ok = reply(Conn, ChannelId, WantReply),
-    case start_session(Conn, ChannelId, State) of
+    case log_error(fun() -> start_session(Conn, ChannelId, State) end) of
         {ok, Session} ->
             {ok, State#state{session = Session}};
         quit ->
@@ -238,7 +238,8 @@ handle_ssh_msg(
     %% Keys typed before the shell request have no view to reach; drop them.
     {ok, State};
 handle_ssh_msg({ssh_cm, _Conn, {data, ChannelId, 0, Data}}, #state{session = Session} = State) ->
-    apply_session_result(arizona_terminal_session:handle_key(Session, Data), ChannelId, State);
+    Result = log_error(fun() -> arizona_terminal_session:handle_key(Session, Data) end),
+    apply_session_result(Result, ChannelId, State);
 handle_ssh_msg(
     {ssh_cm, _Conn, {window_change, _ChannelId, Cols, Rows, _PixW, _PixH}},
     #state{session = undefined} = State
@@ -287,6 +288,37 @@ apply_session_result(quit, ChannelId, State) ->
 apply_session_result({cont, Session}, _ChannelId, State) ->
     {ok, State#state{session = Session}}.
 
+%% ssh ends the channel on an error raised by handle_ssh_msg/2 without a word about it. It
+%% does not hide one raised by handle_msg/2, which ends the channel with a crash report.
+log_error(Fun) ->
+    try
+        Fun()
+    catch
+        error:Reason:Stacktrace ->
+            ok = logger:error("A terminal session served over SSH ended: ~ts", [
+                erl_error:format_exception(error, reason_name(Reason), without_values(Stacktrace))
+            ]),
+            erlang:raise(error, Reason, Stacktrace)
+    end.
+
+%% What the user typed, a password included, may be in any value of an error: the key, the
+%% driver's state, the frame. So the log gets the kind of error and where it was raised.
+reason_name(Reason) when tuple_size(Reason) > 0, is_atom(element(1, Reason)) ->
+    element(1, Reason);
+reason_name(Reason) when is_atom(Reason) ->
+    Reason;
+reason_name(_Reason) ->
+    error.
+
+without_values(Stacktrace) ->
+    [
+        {Mod, Fun, arity(ArgsOrArity), lists:keydelete(error_info, 1, Info)}
+     || {Mod, Fun, ArgsOrArity, Info} <:- Stacktrace
+    ].
+
+arity(Args) when is_list(Args) -> length(Args);
+arity(Arity) -> Arity.
+
 %% Mount the live view with the channel as its transport. The output function
 %% writes frames to the SSH channel; the driver owns cursor/screen setup+teardown.
 start_session(Conn, ChannelId, State) ->
@@ -301,15 +333,34 @@ mount_bindings(#state{rows = Rows, cols = Cols}) ->
 %% write runs in a process of its own because `ssh_connection:send/5` does not apply its
 %% timeout to data held back by the client's window. Type 0 is normal channel data. A send
 %% error (a closing channel) is swallowed -- the matching `closed` event stops the session.
-send(Conn, ChannelId, Iodata, Timeout) ->
+send(Conn, ChannelId, Output, Timeout) ->
+    Bytes = to_bytes(Output),
     {Writer, Mon} = spawn_monitor(fun() ->
-        ssh_connection:send(Conn, ChannelId, 0, Iodata, infinity)
+        ssh_connection:send(Conn, ChannelId, 0, Bytes, infinity)
     end),
     receive
         {'DOWN', Mon, process, Writer, _Reason} -> ok
     after Timeout ->
         true = exit(Writer, kill),
         exit({shutdown, client_stalled})
+    end.
+
+%% The conversion ssh would do: bytes as they are, else code points as UTF-8. It does it in
+%% the connection process, where output it cannot convert takes down every channel the
+%% client has open.
+to_bytes(Output) ->
+    try
+        iolist_to_binary(Output)
+    catch
+        error:badarg -> code_points_to_bytes(Output)
+    end.
+
+code_points_to_bytes(Output) ->
+    try unicode:characters_to_binary(Output) of
+        Bytes when is_binary(Bytes) -> Bytes;
+        _NoText -> erlang:error({bad_output, Output})
+    catch
+        error:badarg -> erlang:error({bad_output, Output})
     end.
 
 reply(_Conn, _ChannelId, false) ->

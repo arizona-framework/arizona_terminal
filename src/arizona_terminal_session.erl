@@ -359,22 +359,14 @@ call_view(Pid, Call, Gone) ->
     end.
 
 repaint(Session, Effects) ->
-    #session{pid = Pid, driver = Driver, dstate = DState, frame = LastFrame, out = Out} = Session,
+    #session{pid = Pid, driver = Driver, dstate = DState, frame = LastFrame} = Session,
     Frame = render_frame(Pid, LastFrame),
     Teardown = fun() -> do_teardown(Session) end,
     {Output, Next, DState1} = on_raise(
         fun() -> call_paint(Driver, Frame, Effects, DState) end,
         Teardown
     ),
-    %% An error or a throw is about this output alone, such as a byte `io:put_chars/1`
-    %% refuses. After an exit nothing more can be written.
-    ok =
-        try
-            Out(Output)
-        catch
-            Class:Reason:Stacktrace when Class =/= exit ->
-                on_raise(fun() -> erlang:raise(Class, Reason, Stacktrace) end, Teardown)
-        end,
+    ok = write(Session, Output, Teardown),
     Session1 = Session#session{dstate = DState1, frame = Frame},
     case Next of
         stop ->
@@ -384,8 +376,22 @@ repaint(Session, Effects) ->
             {cont, Session1}
     end.
 
-do_teardown(#session{driver = Driver, dstate = DState, out = Out}) ->
-    ok = Out(call_teardown(Driver, DState)).
+%% A driver whose teardown raises or is refused cannot restore the terminal, so it at least
+%% gets its cursor back.
+do_teardown(#session{driver = Driver, dstate = DState, out = Out} = Session) ->
+    Default = fun() -> Out(arizona_terminal_default_driver:teardown(DState)) end,
+    Output = on_raise(fun() -> call_teardown(Driver, DState) end, Default),
+    write(Session, Output, Default).
+
+%% An error or a throw is about this output alone, such as a byte `io:put_chars/1` refuses,
+%% so `Restore` can still write. After an exit nothing more can be written.
+write(#session{out = Out}, Output, Restore) ->
+    try
+        ok = Out(Output)
+    catch
+        Class:Reason:Stacktrace when Class =/= exit ->
+            on_raise(fun() -> erlang:raise(Class, Reason, Stacktrace) end, Restore)
+    end.
 
 %% Dispatch each driver callback to the driver if it implements it, else to
 %% arizona_terminal_default_driver's default. The driver is loaded once in start/5,

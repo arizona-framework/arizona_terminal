@@ -458,6 +458,9 @@ raising_teardown_keeps_the_first_exception(Config) when is_list(Config) ->
         keys, Raised(fun() -> arizona_terminal_session:handle_key(Session, ~"k") end)
     ),
     ?assertEqual(paint, Raised(fun() -> push_quit(Session) end)),
+    %% The driver restored nothing either time, so the session gave the cursor back.
+    CursorShow = iolist_to_binary(io_ansi:cursor_show()),
+    ?assertEqual([CursorShow, CursorShow], collect_frames()),
     ok = arizona_terminal_session:stop(Session).
 
 bad_paint_restores_terminal(Config) when is_list(Config) ->
