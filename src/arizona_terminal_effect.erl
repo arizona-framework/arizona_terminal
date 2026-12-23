@@ -14,7 +14,8 @@ paint-model concern and stays the responsibility of a custom driver.
 
 An app's own terminal commands go in a module that declares
 `-behaviour(arizona_command_builder)` with `target() -> terminal`, as this one does. The
-compiler then refuses them in the template of another target, and in a frame's content.
+compiler then refuses them in the template of another target, and in a frame's content,
+once that module is compiled: list it in `erl_first_files`, or keep it in a dependency.
 
 ```erlang
 handle_event(~"key", #{key := $q}, Bindings) ->

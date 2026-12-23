@@ -6,7 +6,8 @@
 - A `?terminal` template that does not compile is explained in the terminal's own terms, naming
   `line` and `col` rather than HTML elements.
 - `arizona_terminal_effect` declares itself a command builder: one of its commands written in an
-  `?html` or `?json` event attribute, or in a frame's content, is refused at compile time.
+  `?html` or `?json` event attribute is refused at compile time, and one in a frame's content at
+  compile time or as the frame renders.
 - `arizona_live:disconnect/2` ends a terminal session: its effects are painted and the terminal is
   restored.
 - A live view that stops by itself, such as on a drain, no longer crashes its terminal session:

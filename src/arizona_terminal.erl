@@ -16,8 +16,9 @@ The frame is printed from the live process's diffed snapshot, not from a
 fresh render of the template, so a repaint runs no child `mount/1` or
 `handle_update/3`. A terminal therefore sees what a web client sees:
 `az-nodiff` content renders once, a slot whose reads are not tracked freezes
-after its first render, and after a hot reload edited template text appears
-once a slot depending on it changes (the terminal does not repaint on reload).
+after its first render, and template text edited by a hot reload appears once a
+slot depending on it changes, unless the dev reloader is on
+(`arizona_reloader:enabled/0`): the session then mounts the view again.
 
 ## Vocabulary
 
