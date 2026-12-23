@@ -5,6 +5,7 @@
 
 %% A `?terminal` view that says goodbye as it stops: a drain logs a last line and
 %% ends the live process, so its transport handles that push once the view is gone.
+%% The key `x` has it end its own page with `arizona_live:disconnect/2`.
 %% `drain_on_mount` has the view drain itself before anything has rendered it, and
 %% `raise_on_unmount` has its cleanup raise. A `mount_gate` counter lets that many mounts
 %% through, and the next one raises.
@@ -28,6 +29,9 @@ render(Bindings) ->
 
 -spec handle_event(az:event_name(), az:event_payload(), az:bindings()) ->
     az:handle_event_ret().
+handle_event(~"key", #{~"key" := ~"x"}, Bindings) ->
+    ok = arizona_live:disconnect(self(), [arizona_term_demo_effects:log(~"goodbye")]),
+    {count(Bindings), #{}, []};
 handle_event(~"key", _Payload, Bindings) ->
     {count(Bindings), #{}, []}.
 

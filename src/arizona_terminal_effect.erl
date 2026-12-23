@@ -12,12 +12,19 @@ These are *frame-orthogonal* -- they don't depend on the paint model, so they wo
 with the default full-frame repaint. Append-only output like a scrolling log is a
 paint-model concern and stays the responsibility of a custom driver.
 
+An app's own terminal commands go in a module that declares
+`-behaviour(arizona_command_builder)` with `target() -> terminal`, as this one does. The
+compiler then refuses them in the template of another target, and in a frame's content,
+once that module is compiled: list it in `erl_first_files`, or keep it in a dependency.
+
 ```erlang
 handle_event(~"key", #{key := $q}, Bindings) ->
     {Bindings, #{}, [arizona_terminal_effect:quit()]}.
 ```
 """.
+-behaviour(arizona_command_builder).
 
+-export([target/0]).
 -export([quit/0]).
 -export([set_title/1]).
 -export([bell/0]).
@@ -25,6 +32,9 @@ handle_event(~"key", #{key := $q}, Bindings) ->
 -ignore_xref([quit/0]).
 -ignore_xref([set_title/1]).
 -ignore_xref([bell/0]).
+
+-spec target() -> terminal.
+target() -> terminal.
 
 -doc "Stop the terminal session: the driver tears down (restores the terminal) and exits.".
 -spec quit() -> arizona_effect:cmd().

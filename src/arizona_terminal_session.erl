@@ -21,9 +21,10 @@ The owning process must also:
 
 - trap exits, and end the session when the live view's `{'EXIT', _, _}` arrives, with
   `teardown/1` and then `stop/1`. That message is the one sign that the view is over: a
-  view may push effects and stop (a drain, say), so it can be gone by the time a push or a
-  key is handled. Its last effects are then painted over the last frame, and the call
-  returns `{cont, Session}` as usual.
+  view may push effects and stop (on a drain, or on `arizona_live:disconnect/2`), so it can
+  be gone by the time a push or a key is handled. Its last effects are then painted over
+  the last frame, and the call returns `{cont, Session}` as usual. What the callback that
+  ends the view changed in its state may not be: say the last word in an effect.
 - handle these messages in arrival order: taking the `'EXIT'` first loses the last effects.
 - call `stop/1` after a `quit` from `handle_key/2`, `handle_push/2` or `handle_reload/1,2`,
   or once one of them raised. The teardown is emitted by then, unless it was the output

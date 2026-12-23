@@ -12,6 +12,8 @@
 -export([serve_exits_on_linked_death/1]).
 -export([serve_tolerates_dead_view/1]).
 -export([serve_paints_pushes_of_stopped_view/1]).
+-export([serve_paints_effects_of_disconnected_view/1]).
+-export([serve_answers_key_that_disconnects/1]).
 -export([serve_survives_key_to_stopped_view/1]).
 -export([serve_survives_view_stopping_under_a_key/1]).
 -export([serve_paints_farewell_of_view_stopped_at_mount/1]).
@@ -59,6 +61,8 @@ all() ->
         serve_exits_on_linked_death,
         serve_tolerates_dead_view,
         serve_paints_pushes_of_stopped_view,
+        serve_paints_effects_of_disconnected_view,
+        serve_answers_key_that_disconnects,
         serve_survives_key_to_stopped_view,
         serve_survives_view_stopping_under_a_key,
         serve_paints_farewell_of_view_stopped_at_mount,
@@ -222,6 +226,44 @@ serve_paints_pushes_of_stopped_view(Config) when is_list(Config) ->
         ?assert(contains(Ticked, ~"tick")),
         ?assert(contains(Farewell, ~"goodbye")),
         ?assert(contains(Farewell, ~"count 0")),
+        ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), Teardown)
+    end).
+
+%% `arizona_live:disconnect/2` ends a view as a drain does: its effects are painted over
+%% the last frame, with a raising unmount/1 too, and the terminal is restored once. The key
+%% behind it is not handled.
+serve_paints_effects_of_disconnected_view(Config) when is_list(Config) ->
+    ok = lists:foreach(fun disconnect_view/1, [false, true]).
+
+disconnect_view(RaiseOnUnmount) ->
+    with_farewell(#{raise_on_unmount => RaiseOnUnmount}, fun(Fixture) ->
+        #{session := Session, view := ViewPid, reader := Reader, vmon := VMon} = Fixture,
+        _Initial = next_out(),
+        ok = arizona_live:disconnect(ViewPid, [arizona_term_demo_effects:log(~"revoked")]),
+        receive
+            {'DOWN', VMon, process, ViewPid, Reason} ->
+                ?assertEqual(RaiseOnUnmount, Reason =/= {shutdown, disconnect})
+        after 2000 -> ct:fail(view_still_running)
+        end,
+        self() ! {term_input, eof},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        [Last, Teardown] = collect_frames(),
+        ?assert(contains(Last, ~"revoked")),
+        ?assert(contains(Last, ~"count 0")),
+        ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), Teardown)
+    end).
+
+%% A view may end its own page from a handler: the key is answered first, then the effects
+%% are painted, and nothing else ends the loop. The count is not asserted: the view may be
+%% gone before the session asks it for the frame.
+serve_answers_key_that_disconnects(Config) when is_list(Config) ->
+    with_farewell(#{}, fun(#{session := Session, reader := Reader}) ->
+        _Initial = next_out(),
+        self() ! {term_input, ~"x"},
+        ok = arizona_terminal_tty:serve(Session, Reader),
+        [Answered, Last, Teardown] = collect_frames(),
+        ?assertNot(contains(Answered, ~"goodbye")),
+        ?assert(contains(Last, ~"goodbye")),
         ?assertEqual(iolist_to_binary(io_ansi:cursor_show()), Teardown)
     end).
 
