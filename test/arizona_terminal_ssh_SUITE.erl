@@ -13,6 +13,12 @@
 -export([disconnect_removes_subscriber/1]).
 -export([live_view_crash_tears_down/1]).
 -export([stopping_view_says_goodbye/1]).
+-export([bad_paint_ends_only_its_channel/1]).
+-export([bad_push_paint_ends_only_its_channel/1]).
+-export([bad_setup_ends_only_its_channel/1]).
+-export([bad_teardown_ends_only_its_channel/1]).
+-export([code_points_are_painted/1]).
+-export([logged_error_holds_nothing_typed/1]).
 -export([stalled_clients_end_their_channels/1]).
 -export([daemon_opts_bounds_sessions/1]).
 -export([data_before_shell_keeps_channel/1]).
@@ -20,6 +26,8 @@
 -export([second_shell_refused/1]).
 -export([exec_replies_failure/1]).
 -export([reload_remounts_in_place/1]).
+%% The logger handler of `with_output_channels/2`.
+-export([log/2]).
 
 %% End-to-end: arizona_terminal_ssh serves the ?terminal demo view over a real SSH daemon,
 %% driven by the OTP ssh client. A throwaway host key + accept-all password auth
@@ -39,6 +47,12 @@ all() ->
         disconnect_removes_subscriber,
         live_view_crash_tears_down,
         stopping_view_says_goodbye,
+        bad_paint_ends_only_its_channel,
+        bad_push_paint_ends_only_its_channel,
+        bad_setup_ends_only_its_channel,
+        bad_teardown_ends_only_its_channel,
+        logged_error_holds_nothing_typed,
+        code_points_are_painted,
         stalled_clients_end_their_channels,
         daemon_opts_bounds_sessions,
         data_before_shell_keeps_channel,
@@ -183,6 +197,93 @@ stopping_view_says_goodbye(Config) when is_list(Config) ->
     ok = ssh:close(Conn),
     ok = ssh:stop_daemon(Daemon).
 
+%% ssh converts what a channel writes in the process every channel of the connection shares,
+%% so output it cannot convert has to be refused before it gets there.
+bad_paint_ends_only_its_channel(Config) when is_list(Config) ->
+    ok = lists:foreach(
+        fun(Key) ->
+            with_output_channels(Config, fun(Conn, Bad, View) ->
+                ViewMon = monitor(process, View),
+                ok = ssh_connection:send(Conn, Bad, Key),
+                ?assertEqual(~"output-driver-teardown", recv_until_closed(Conn, Bad)),
+                _ = await_logged(~"bad_output"),
+                %% Stopped, so its unmount/1 ran, rather than killed by its link.
+                ?assertEqual(normal, await_down(View, ViewMon))
+            end)
+        end,
+        [~"j", ~"l"]
+    ).
+
+bad_push_paint_ends_only_its_channel(Config) when is_list(Config) ->
+    with_output_channels(Config, fun(Conn, Bad, View) ->
+        ViewMon = monitor(process, View),
+        {links, [Channel]} = process_info(View, links),
+        ok = ssh_connection:send(Conn, Bad, ~"p"),
+        ok = wait_until(fun() -> channel_got_key(Channel) end),
+        View ! {arizona_view, ~"farewell", tick},
+        ?assertEqual(~"output-driver-teardown", recv_until_closed(Conn, Bad)),
+        _ = await_logged(~"bad_output"),
+        ?assertEqual(normal, await_down(View, ViewMon))
+    end).
+
+bad_setup_ends_only_its_channel(Config) when is_list(Config) ->
+    with_output_channels(Config, fun(Conn, _Other, _View) ->
+        ok = application:set_env(arizona_terminal, output_driver_setup, [junk]),
+        try
+            %% It goes out with the first frame, so the terminal was not touched.
+            ?assertEqual(<<>>, recv_until_closed(Conn, open_shell(Conn))),
+            _ = await_logged(~"bad_output")
+        after
+            ok = application:unset_env(arizona_terminal, output_driver_setup)
+        end
+    end).
+
+%% The driver cannot restore the terminal, so the session gives it its cursor back.
+bad_teardown_ends_only_its_channel(Config) when is_list(Config) ->
+    ok = lists:foreach(
+        fun(Key) ->
+            with_output_channels(Config, fun(Conn, Bad, View) ->
+                ViewMon = monitor(process, View),
+                ok = ssh_connection:send(Conn, Bad, Key),
+                ?assertEqual(
+                    iolist_to_binary(io_ansi:cursor_show()), recv_until_closed(Conn, Bad)
+                ),
+                _ = await_logged(~"bad_output"),
+                ?assertEqual(normal, await_down(View, ViewMon))
+            end)
+        end,
+        [~"t", ~"b"]
+    ).
+
+%% The values of an error may hold what was typed, a password included.
+logged_error_holds_nothing_typed(Config) when is_list(Config) ->
+    ok = lists:foreach(
+        fun({Keys, Error, Value}) ->
+            with_output_channels(Config, fun(Conn, Bad, _View) ->
+                ok = ssh_connection:send(Conn, Bad, Keys),
+                _ = recv_until_closed(Conn, Bad),
+                Text = await_logged(Error),
+                ?assertNot(contains(Text, Value)),
+                %% Where it was raised.
+                ?assert(contains(Text, ~"arizona_terminal_session"))
+            end)
+        end,
+        [
+            {~"nhunter2", ~"bad argument", ~"hunter2"},
+            {~"ihunter2", ~"bad_keys", ~"hunter2"},
+            {~"j", ~"bad_output", ~"junk"}
+        ]
+    ).
+
+%% A list with a code point no byte holds is no iodata, but ssh writes it as UTF-8.
+code_points_are_painted(Config) when is_list(Config) ->
+    with_output_channels(Config, fun(Conn, Ch, _View) ->
+        ok = ssh_connection:send(Conn, Ch, ~"e"),
+        ?assertEqual(~"P€", recv_channel(Conn, Ch)),
+        ok = ssh_connection:send(Conn, Ch, ~"x"),
+        ?assert(contains(recv_channel(Conn, Ch), ~"count 2"))
+    end).
+
 stalled_clients_end_their_channels(Config) when is_list(Config) ->
     %% A client that stops reading blocks its channel's writes. The channel gives up on it,
     %% and its view is stopped with it, rather than waiting for as long as the client stays
@@ -315,6 +416,77 @@ reload_remounts_in_place(Config) when is_list(Config) ->
 %% Helpers
 %% --------------------------------------------------------------------
 
+%% Runs `Fun` with one of two channels a client has open on one connection, and the view
+%% behind it. The other channel must still be served afterwards, on the same connection.
+with_output_channels(Config, Fun) ->
+    {Daemon, Port} = start_farewell_daemon(Config, arizona_term_output_driver, []),
+    HandlerConfig = #{level => error, config => #{suite => self()}},
+    ok = logger:add_handler(?MODULE, ?MODULE, HandlerConfig),
+    try
+        {ok, Conn} = ssh:connect("localhost", Port, connect_opts()),
+        ConnMon = monitor(process, Conn),
+        Ch1 = open_shell(Conn),
+        ?assert(contains(recv_channel(Conn, Ch1), ~"count 0")),
+        View1 = new_farewell_view([]),
+        Ch2 = open_shell(Conn),
+        ?assert(contains(recv_channel(Conn, Ch2), ~"count 0")),
+        Fun(Conn, Ch2, new_farewell_view([View1])),
+        ok = ssh_connection:send(Conn, Ch1, ~"x"),
+        ?assert(contains(recv_channel(Conn, Ch1), ~"count 1")),
+        receive
+            {'DOWN', ConnMon, process, Conn, Reason} -> ct:fail({connection_ended, Reason})
+        after 0 -> ok
+        end,
+        true = demonitor(ConnMon, [flush]),
+        ok = ssh:close(Conn)
+    after
+        ok = logger:remove_handler(?MODULE),
+        ok = ssh:stop_daemon(Daemon)
+    end.
+
+%% The error that ended a channel, as an operator finds it in the log.
+await_logged(Error) ->
+    receive
+        {logged, Text} ->
+            case contains(Text, Error) of
+                true -> Text;
+                false -> await_logged(Error)
+            end
+    after 3000 -> ct:fail({not_logged, Error})
+    end.
+
+%% The key is in the driver's state, so what follows it comes after.
+channel_got_key(Channel) ->
+    Text = io_lib:format("~p", [sys:get_state(Channel)]),
+    contains(unicode:characters_to_binary(Text), ~"junk").
+
+-spec log(logger:log_event(), logger:handler_config()) -> ok.
+log(Event, #{config := #{suite := Suite}}) ->
+    Suite ! {logged, unicode:characters_to_binary(logger_formatter:format(Event, #{}))},
+    ok.
+
+open_shell(Conn) ->
+    {ok, Ch} = ssh_connection:session_channel(Conn, 5000),
+    ok = ssh_connection:shell(Conn, Ch),
+    Ch.
+
+%% The next data of one channel.
+recv_channel(Conn, Ch) ->
+    receive
+        {ssh_cm, Conn, {data, Ch, 0, Bin}} -> Bin
+    after 3000 -> ct:fail({nothing_received, Ch})
+    end.
+
+%% All the data one channel still sends, up to its close.
+recv_until_closed(Conn, Ch) ->
+    receive
+        {ssh_cm, Conn, {data, Ch, 0, Bin}} ->
+            <<Bin/binary, (recv_until_closed(Conn, Ch))/binary>>;
+        {ssh_cm, Conn, {closed, Ch}} ->
+            <<>>
+    after 3000 -> ct:fail({not_closed, Ch})
+    end.
+
 %% The farewell view that is not one of `Known`, found by the label it gives itself.
 new_farewell_view(Known) ->
     Views = fun() ->
@@ -390,10 +562,13 @@ start_farewell_daemon(Config) ->
     start_farewell_daemon(Config, []).
 
 start_farewell_daemon(Config, DaemonOpts) ->
+    start_farewell_daemon(Config, arizona_term_demo_driver, DaemonOpts).
+
+start_farewell_daemon(Config, Driver, DaemonOpts) ->
     {ok, Daemon} = arizona_terminal_ssh:start(#{
         port => 0,
         handler => arizona_term_farewell,
-        driver => arizona_term_demo_driver,
+        driver => Driver,
         system_dir => filename:join(?config(priv_dir, Config), "host_keys"),
         daemon_opts => [
             {auth_methods, "password"},
