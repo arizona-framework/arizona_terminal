@@ -152,11 +152,11 @@ state change made by the handler that ends the view may never be painted.
 A view drives the terminal back with **effects** from `arizona_terminal_effect` (the
 `?terminal` analog of `arizona_js` / `arizona_android`): `quit/0` stops the session,
 `set_title/1` sets the terminal title, `bell/0` rings it. They are return values of a
-handler, not content or an attribute: written in a template they are refused, at compile
-time or, in content when the compiler cannot see the command, as the frame renders. The
-default driver's `paint/3` interprets these and repaints in place (no full-screen clear,
-so no flicker). Effects tied to a specific paint model (e.g. a scrolling log above a
-pinned block) stay the concern of a custom driver, like the demo's.
+handler, not content or an attribute: written in a template they are refused: an
+attribute at compile time, content at compile time or as the frame renders. The default
+driver's `paint/3` interprets these and repaints in place (no full-screen clear, so no
+flicker). Effects tied to a specific paint model (e.g. a scrolling log above a pinned
+block) stay the concern of a custom driver, like the demo's.
 
 ## Demos
 
