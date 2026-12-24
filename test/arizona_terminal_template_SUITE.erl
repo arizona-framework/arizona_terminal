@@ -10,6 +10,7 @@
 -export([all/0]).
 -export([groups/0]).
 -export([terminal_target_marked/1]).
+-export([error_template_answers_the_crash_text/1]).
 -export([terminal_value_marked_for_escape/1]).
 -export([terminal_sanitizes_control_chars/1]).
 -export([terminal_renders_styled_ansi/1]).
@@ -38,6 +39,7 @@ groups() ->
     [
         {terminal, [parallel], [
             terminal_target_marked,
+            error_template_answers_the_crash_text,
             terminal_value_marked_for_escape,
             terminal_sanitizes_control_chars,
             terminal_renders_styled_ansi,
@@ -567,3 +569,20 @@ split_forms([{dot, _} = Dot | Rest], Current, Acc) ->
     split_forms(Rest, [], [lists:reverse([Dot | Current]) | Acc]);
 split_forms([Token | Rest], Current, Acc) ->
     split_forms(Rest, [Token | Current], Acc).
+
+%% A listener naming `arizona_error_template` reaches this backend for a terminal
+%% route's crash: the plain-text report, then the request ID.
+error_template_answers_the_crash_text(Config) when is_list(Config) ->
+    {ContentType, Body} = arizona_terminal:error_template(#{
+        request_id => ~"rid-1",
+        error_info => #{
+            class => error,
+            reason => boom,
+            stacktrace => [],
+            handler => arizona_terminal_template_SUITE,
+            backend => arizona_terminal
+        }
+    }),
+    ?assertEqual(~"text/plain; charset=utf-8", ContentType),
+    ?assertNotEqual(nomatch, binary:match(Body, ~"boom")),
+    ?assertMatch({match, _}, re:run(Body, ~"\nRequest ID: rid-1\n$")).
