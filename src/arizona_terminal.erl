@@ -80,6 +80,7 @@ never sanitized.
 -export([target/0]).
 -export([supports_live_root/0]).
 -export([content_type/0]).
+-export([error_template/1]).
 -export([supports_local/0]).
 -export([single_root_document/0]).
 -export([supports_nodiff_keep/0]).
@@ -282,6 +283,12 @@ target() -> terminal.
 supports_live_root() -> false.
 
 content_type() -> ~"text/plain; charset=utf-8".
+
+%% The crash report a listener naming `arizona_error_template` answers a terminal
+%% route's crash with: the plain-text report and the request ID, which a terminal
+%% shows as it is.
+error_template(#{request_id := Id, error_info := ErrorInfo}) ->
+    {content_type(), arizona_error:crash_text(Id, ErrorInfo)}.
 
 supports_local() -> false.
 
