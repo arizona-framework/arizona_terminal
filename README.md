@@ -164,6 +164,10 @@ block) stay the concern of a custom driver, like the demo's.
 to quit). `make ssh-server` serves the same view over SSH; connect with
 `make ssh-client` from another shell.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 Apache-2.0, see [LICENSE.md](LICENSE.md).

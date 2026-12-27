@@ -1,6 +1,6 @@
 # Security policy
 
-Thanks for helping make arizona_watcher_fs safer for everyone.
+Thanks for helping make arizona_terminal safer for everyone.
 
 Find below updated information on our security policy.
 
@@ -14,7 +14,9 @@ you to ensure that your findings get the appropriate handling.
 ## Reporting Security Issues
 
 If you believe you have found a security vulnerability in this repository,
-please report it to <contact@williamthome.dev>.
+please report it privately with
+[GitHub's form](https://github.com/arizona-framework/arizona_terminal/security/advisories/new).
+If you can't use it, write to <contact@arizona-framework.org>.
 
 Please do not report security vulnerabilities through public channels, like
 GitHub issues, discussions, or pull requests.
