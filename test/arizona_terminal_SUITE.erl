@@ -100,7 +100,7 @@ initial_paint_stop_quits(Config) when is_list(Config) ->
             )
         ),
         ?assert(contains(collect_out(), ~"stop-driver-teardown")),
-        ?assertEqual(Subscribers, arizona_pubsub:subscribers(demo)),
+        ok = wait_until(fun() -> arizona_pubsub:subscribers(demo) =:= Subscribers end),
         ?assertEqual({messages, []}, process_info(self(), messages))
     after
         process_flag(trap_exit, Prev)
@@ -159,7 +159,7 @@ broadcast_pushes_log_effect(Config) when is_list(Config) ->
     {ok, _ViewId, _} = arizona_live:mount(Pid),
     ok = arizona_pubsub:broadcast(demo, {chat, ~"hello there"}),
     receive
-        {arizona_push, _, _Ops, Effects, _} ->
+        {arizona_push, _, _Ops, Effects, _, _} ->
             ?assertEqual([~"hello there"], arizona_term_demo_driver:log_lines(Effects))
     after 2000 ->
         ct:fail(no_push_received)
