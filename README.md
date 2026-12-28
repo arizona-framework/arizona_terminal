@@ -13,6 +13,12 @@ server.
 ]}.
 ```
 
+and list both in your application's `applications`, so that a release includes them:
+
+```erlang
+{applications, [kernel, stdlib, arizona, arizona_terminal]}.
+```
+
 Requires OTP 29 (the backend calls `io_ansi`). Include the header beside Arizona's:
 
 ```erlang
