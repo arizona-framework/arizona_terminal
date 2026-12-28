@@ -13,7 +13,6 @@ jobs:
   rebar-lock:
     name: Update rebar.lock
 
-    permissions:
-      contents: write
-
-    uses: arizona-framework/.github/.github/workflows/rebar-lock.yml@c465885aaf0f29ff84c2e717f121919f109d0596 # main
+    uses: arizona-framework/.github/.github/workflows/rebar-lock.yml@0568ff54889cdb4f5f4d7bda7e8364cdf1080411 # main
+    secrets:
+      bot-private-key: ${{ secrets.ARIZONA_BOT_PRIVATE_KEY }}
