@@ -1,0 +1,19 @@
+---
+name: Update rebar.lock
+
+"on":
+  pull_request:
+    paths:
+      - rebar.config
+
+permissions:
+  contents: read
+
+jobs:
+  rebar-lock:
+    name: Update rebar.lock
+
+    permissions:
+      contents: write
+
+    uses: arizona-framework/.github/.github/workflows/rebar-lock.yml@c465885aaf0f29ff84c2e717f121919f109d0596 # main
