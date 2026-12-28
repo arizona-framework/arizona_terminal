@@ -8,8 +8,8 @@ server.
 
 ```erlang
 {deps, [
-    {arizona, "0.5.0"},
-    {arizona_terminal, "0.1.0"}
+    arizona,
+    arizona_terminal
 ]}.
 ```
 
