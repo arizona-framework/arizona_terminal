@@ -13,7 +13,7 @@ changes.
 
 It is parameterized by a driver module and an output function `t:out/0`
 (`fun((iodata()) -> ok)`), which exits when it can write no more. The owning process
-becomes the live view's transport: it must forward each `{arizona_push, _, _, Effects, _}`
+becomes the live view's transport: it must forward each `{arizona_push, _, _, Effects, _, _}`
 it receives to `handle_push/2`, key reads to `handle_key/2`, terminal resizes to `resize/3`,
 and `{arizona_reloader, reload}` to `handle_reload/1,2`.
 
@@ -148,7 +148,7 @@ handle_key(#session{driver = Driver, dstate = DState} = Session, Input) ->
     end.
 
 -doc """
-Handles a live-process push (the `Effects` from an `{arizona_push, _, _, Effects, _}` the
+Handles a live-process push (the `Effects` from an `{arizona_push, _, _, Effects, _, _}` the
 owning process received): repaints via the driver, returning `quit` if the driver
 stops.
 """.
@@ -309,7 +309,7 @@ stop_view(Pid) ->
 flush(Pid) ->
     receive
         {'EXIT', Pid, _Reason} -> flush(Pid);
-        {arizona_push, _ViewId, _Ops, _Effects, _Observed} -> flush(Pid)
+        {arizona_push, _ViewId, _Ops, _Effects, _Observed, _SentAt} -> flush(Pid)
     after 0 -> ok
     end.
 

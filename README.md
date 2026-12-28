@@ -8,8 +8,15 @@ server.
 
 ```erlang
 {deps, [
-    {arizona_terminal, {git, "https://github.com/arizona-framework/arizona_terminal.git", {branch, "main"}}}
+    {arizona, "0.5.0"},
+    {arizona_terminal, "0.1.0"}
 ]}.
+```
+
+and list both in your application's `applications`, so that a release includes them:
+
+```erlang
+{applications, [kernel, stdlib, arizona, arizona_terminal]}.
 ```
 
 Requires OTP 29 (the backend calls `io_ansi`). Include the header beside Arizona's:
@@ -43,7 +50,7 @@ in place (`arizona_terminal_session:handle_reload/1,2`): the session joins the r
 topic at start, and on `{arizona_reloader, reload}` stops the live process, mounts a fresh one from
 the connection's bindings (an SSH channel's current geometry) and repaints, so the view's
 state resets as a browser page's does. A terminal client does not reconnect, so this is the
-terminal's counterpart of the WebSocket close described under "Exit reason to close code".
+terminal's counterpart of the WebSocket close described under "Exit reason to close code" in [Arizona's architecture guide](https://github.com/arizona-framework/arizona/blob/main/docs/architecture.md).
 Otherwise, edited template text appears once a slot depending on it changes.
 
 Escaping is per-backend via the `c:arizona_renderer:escape/1` callback, selected by the

@@ -73,6 +73,7 @@ never sanitized.
 -export([content_slot_close/0]).
 -export([is_void/1]).
 -export([raw_text_kind/2]).
+-export([data_format/2]).
 -export([content_context/2]).
 -export([neutralize_raw_text/4]).
 -export([scope_static/3]).
@@ -262,6 +263,9 @@ raw_text_kind(_Tag, _Context) ->
     %% Terminal output is plain styled text, not HTML -- no comment markers, so
     %% the raw-text corruption does not apply.
     none.
+
+-spec data_format(arizona_renderer:tag(), #{binary() => binary()}) -> none.
+data_format(_Tag, _LiteralAttrs) -> none.
 
 -spec content_context(arizona_renderer:tag(), arizona_renderer:content_context()) ->
     arizona_renderer:content_context().

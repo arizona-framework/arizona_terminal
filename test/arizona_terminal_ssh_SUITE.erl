@@ -448,7 +448,7 @@ with_output_channels(Config, Fun) ->
         View1 = new_farewell_view([]),
         Ch2 = open_shell(Conn),
         ?assert(contains(recv_channel(Conn, Ch2), ~"count 0")),
-        Fun(Conn, Ch2, new_farewell_view([View1])),
+        _Result = Fun(Conn, Ch2, new_farewell_view([View1])),
         ok = ssh_connection:send(Conn, Ch1, ~"x"),
         ?assert(contains(recv_channel(Conn, Ch1), ~"count 1")),
         receive
