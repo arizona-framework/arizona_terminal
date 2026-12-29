@@ -1,8 +1,8 @@
 {"1.2.0",
-[{<<"arizona">>,{pkg,<<"arizona">>,<<"0.5.0">>},0}]}.
+[{<<"arizona">>,{pkg,<<"arizona">>,<<"0.6.0">>},0}]}.
 [
 {pkg_hash,[
- {<<"arizona">>, <<"9990B1287AEC622C3899A2DC964793B3321830F16C44DF2747255AC89A62D6C2">>}]},
+ {<<"arizona">>, <<"1C6683D520EDF0BF3F1E3FCF913654A9FA645C6535CC45F481CD2C9DBE934AB6">>}]},
 {pkg_hash_ext,[
- {<<"arizona">>, <<"11E46B72D5F26D2257838C6460A86BBCC276F4E0CFF3D45BAED4416203859361">>}]}
+ {<<"arizona">>, <<"603257255202C6B7874E27865FDED1A545339262E2A81DC0B49568B3B077CEB7">>}]}
 ].
